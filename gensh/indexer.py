@@ -16,9 +16,18 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import db, myseed_sync, net, prefix
+from . import db, health, myseed_sync, net, prefix
 from .sources import akwam, ddr, laroza, myseed
 from .warmer import warmer
+
+# job kind -> source, so every fetch is credited to the right breaker
+JOB_SOURCE = {
+    "akwam_list": "akwam",
+    "ddr_list": "ddr",
+    "ddr_ramadan": "ddr",
+    "laroza_list": "laroza",
+    "myseed_fresh": "myseed",
+}
 
 EXTRA_DDR_CATS = (
     "dwayne-johnson-all-movies", "shah-rukh-khan-all-movies", "jackie-chan-all-movies",
@@ -58,6 +67,30 @@ class Indexer:
         self._thread.start()
         tb = threading.Thread(target=self._myseed_loop, name="myseed-backfill", daemon=True)
         tb.start()
+        th = threading.Thread(target=self._health_loop, name="source-health", daemon=True)
+        th.start()
+
+    # ---------------------------------------------------------- source health
+    def _health_loop(self):
+        """Watchdog: probe only the sources whose breaker is open/degraded.
+
+        One tiny GET per backoff window — the moment a site comes back the
+        breaker closes and the normal poll picks the catalog up again, with no
+        restart and no manual step.
+        """
+        self._stop.wait(20)
+        while not self._stop.is_set():
+            try:
+                res = health.probe_all()
+                if res:
+                    self._set(health={"at": time.time(), "probe": res})
+                    # a source just came back: refresh immediately instead of
+                    # waiting for the next 2-minute tick
+                    if any(v.get("ok") for v in res.values()):
+                        self.refresh_now()
+            except Exception:  # noqa: BLE001
+                pass
+            self._stop.wait(45)
 
     # ------------------------------------------------------- MySeed backfill
     def _mylog(self, msg):
@@ -143,6 +176,11 @@ class Indexer:
                     d = json.loads(raw)
             except Exception:
                 pass
+        # merge health snapshot (read directly, not from _status)
+        try:
+            d["health"] = health.all_info()
+        except Exception:
+            d["health"] = {}
         d["items"] = db.count()
         d["movies"] = db.count(kind="movie")
         d["series"] = db.count(kind="series")
@@ -163,7 +201,22 @@ class Indexer:
         jobs = [j for j in jobs if j]
         if not jobs:
             return 0
-        self._set(phase=phase, running=True, done=0, total=len(jobs), errors=0)
+        # a dead source must not hold up the healthy ones: split the batch into
+        # the fast lane (closed breakers) and the rest, then run the fast lane
+        # first and only attempt the rest when their cool-down has elapsed
+        allowed, skipped = [], 0
+        for j in jobs:
+            src = JOB_SOURCE.get(j.get("kind"))
+            if src and not health.usable(src):
+                skipped += 1
+                continue
+            allowed.append(j)
+        if not allowed:
+            self._set(phase=phase, running=False, done=0, total=len(jobs),
+                      errors=skipped, last="%s: skipped %d (sources down)" % (phase, skipped))
+            return 0
+        jobs = allowed
+        self._set(phase=phase, running=True, done=0, total=len(jobs), errors=skipped)
         found = 0
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
             futures = [ex.submit(self._job, j) for j in jobs]
@@ -182,6 +235,28 @@ class Indexer:
         return found
 
     def _job(self, job):
+        kind = job["kind"]
+        src = JOB_SOURCE.get(kind)
+        t0 = time.time()
+        try:
+            items, cat = self._fetch_job(job)
+        except Exception as e:  # noqa: BLE001
+            if src:
+                health.record(src, False, int((time.time() - t0) * 1000), str(e)[:180])
+            raise
+        if src:
+            # an empty-but-valid listing still proves the site is alive
+            health.record(src, True, int((time.time() - t0) * 1000))
+        if items:
+            touch = job.get("touch", True)
+            db.upsert_items(items, cat, touch=touch,
+                            mark_new=job.get("mark_new", touch))
+        if job.get("page") == 1:
+            warmer.kick()
+        return len(items or [])
+
+    def _fetch_job(self, job):
+        """Do the network+parse work for one crawl job; returns (items, cat)."""
         kind = job["kind"]
         if kind == "akwam_list":
             url = akwam.list_urls(job["type"], job["page"])
@@ -227,16 +302,10 @@ class Indexer:
                     db.meta_set("laroza_max_" + cat, mx)
         elif kind == "myseed_fresh":
             res = myseed_sync.fresh_sync(log=self._mylog)
-            return int(res.get("movies") or 0) + int(res.get("selary_pages") or 0)
+            return None, None
         else:
-            return 0
-        if items:
-            touch = job.get("touch", True)
-            db.upsert_items(items, cat, touch=touch,
-                            mark_new=job.get("mark_new", touch))
-        if job.get("page") == 1:
-            warmer.kick()
-        return len(items)
+            return None, None
+        return items, cat
 
     def _laroza_fast(self):
         jobs = []
