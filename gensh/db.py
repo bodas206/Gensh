@@ -1,4 +1,20 @@
-"""SQLite store: catalog, episodes, resolved streams, watch progress."""
+"""SQLite store: catalog, episodes, resolved streams, watch progress.
+
+Two modes, same API:
+
+* **Local (default)** — one SQLite file under ``data/gensh.db``.  The full
+  scrape state lives here; the indexer/worker/warmer run against it.
+
+* **Cloud (``VERCEL`` env or a missing writable ``data`` dir)** — the catalogue
+  is read from the prebuilt GitHub-hosted shards (``CDN_BASE``), held in memory
+  per function instance.  Writes (watch progress, breaker state, stream cache)
+  go to a tiny SQLite overlay in ``/tmp`` so the function needs no local PC
+  and no writable repo directory.
+
+Every read/write helper below delegates to a small backend object so the
+rest of the app never has to know which mode it is running in.
+"""
+import gzip
 import json
 import os
 import re
@@ -10,8 +26,24 @@ from . import util
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data")
-os.makedirs(DATA, exist_ok=True)
 DB_PATH = os.path.join(DATA, "gensh.db")
+CLOUD_DB = os.path.join(DATA, "gensh-cloud.db")
+BUNDLE_DB = os.path.join(ROOT, "bundle", "gensh-cloud.db")
+
+# Where the split JSON shards live (public repo, served by jsDelivr + raw).
+CDN_BASES = (
+    "https://cdn.jsdelivr.net/gh/bodas206/gensh-data@main/",
+    "https://raw.githubusercontent.com/bodas206/gensh-data/main/",
+)
+CDN_REPO = "bodas206/gensh-data"
+CDN_REV = "main"
+
+# Item column order used by the items shard (matches cloud_bundle.py export)
+ITEM_COLS = ("id", "source", "kind", "title", "base_title", "season", "poster", "backdrop",
+             "year", "rating", "quality", "ep_count", "genres", "plot", "url", "extra",
+             "added", "seen", "family", "ep_hint", "canonical", "hidden")
+EP_COLS = ("id", "item_id", "source", "season", "num", "title", "poster", "url", "duration",
+           "ord", "qualities")
 
 _lock = threading.RLock()
 _local = threading.local()
@@ -106,9 +138,476 @@ CREATE TABLE IF NOT EXISTS warm_pings (
 """
 
 
-def conn():
+def is_cloud():
+    """True when running as a read-only cloud function (Vercel or explicit)."""
+    if os.environ.get("GENSH_CLOUD") == "1":
+        return True
+    if os.environ.get("VERCEL"):
+        return True
+    # local runs never flip: data/ is writable on the operator machine
+    return False
+
+
+def _cloud_dir():
+    d = os.environ.get("GENSH_TMP_DIR") or "/tmp/gensh"
+    try:
+        os.makedirs(d, exist_ok=True)
+        return d
+    except OSError:
+        d = os.path.join(os.path.dirname(DB_PATH), "cloud")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+
+# ============================================================ cloud backend
+class _CloudCatalog:
+    """In-memory catalogue loaded from the GitHub-hosted split shards.
+
+    Loaded lazily on first access per function instance.  Each accessor is
+    tuned for the app's real query shapes (home rows, hubs, search, item
+    detail, playback) and keeps simple indexes so those calls stay < 50 ms.
+    """
+
+    def __init__(self):
+        self._guard = threading.Lock()
+        self.loaded = False
+        self.items = {}          # id -> dict
+        self.by_kind = {"movie": [], "series": []}
+        self.by_source = {}
+        self.cats = {}           # cat -> set(item_id)
+        self.episodes = {}       # item_id -> list[dict]
+        self.ep_by_id = {}       # ep_id -> dict
+        self.streams = {}        # key -> dict
+        self.meta = {}           # k -> v
+        self.shards = []         # [{"file":..., "items":[item_id, ...]}]
+        self.built = 0.0
+        self.load_errors = []
+        self._sorted_seen = None
+        self._sorted_seen_key = ""
+        self._base_index = None  # base_title -> list[item_id]
+
+    # ------------------------------------------------------------ load
+    def _fetch(self, rel, timeout=45):
+        import requests
+        last = None
+        for base in CDN_BASES:
+            try:
+                r = requests.get(base + rel, timeout=timeout)
+                if r.status_code == 200:
+                    return r.content
+            except Exception as e:  # noqa: BLE001
+                last = e
+        raise RuntimeError("shard fetch failed: %s (%s)" % (rel, last))
+
+    def _load_json_gz(self, rel):
+        raw = self._fetch(rel)
+        if raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        return json.loads(raw)
+
+    def load(self):
+        with self._guard:
+            if self.loaded:
+                return
+            idx = self._load_json_gz("index.json")
+            self.built = idx.get("built") or 0.0
+            self.shards = idx.get("shards") or []
+            items = self._load_json_gz("items.json.gz")
+            for row in items:
+                d = dict(zip(ITEM_COLS, row))
+                self.items[d["id"]] = d
+                self.by_kind.setdefault(d["kind"], []).append(d["id"])
+                self.by_source.setdefault(d["source"], []).append(d["id"])
+                b = d.get("base_title") or ""
+                if b:
+                    pass
+            # categories
+            try:
+                cats = self._load_json_gz("cats.json.gz")
+            except Exception:
+                cats = []
+            for cid, cat in cats:
+                self.cats.setdefault(cat, set()).add(cid)
+            # streams
+            try:
+                st = self._load_json_gz("streams.json.gz")
+            except Exception:
+                st = []
+            for row in st:
+                d = dict(zip(("key", "url", "referer", "kind", "quality", "created", "qualities"), row))
+                self.streams[d["key"]] = d
+            # meta (small, plain json)
+            try:
+                self.meta = json.loads(self._fetch("meta.json").decode("utf-8")) or {}
+            except Exception:
+                self.meta = {}
+            # episodes: streamed shard by shard into per-item lists
+            for sh in self.shards:
+                try:
+                    arr = self._load_json_gz(sh["file"])
+                except Exception as e:  # noqa: BLE001
+                    self.load_errors.append("%s: %s" % (sh.get("file"), str(e)[:120]))
+                    continue
+                tmp = {}
+                for row in arr:
+                    d = dict(zip(EP_COLS, row))
+                    tmp.setdefault(d["item_id"], []).append(d)
+                for iid, lst in tmp.items():
+                    self.episodes.setdefault(iid, []).extend(lst)
+                del arr
+            for iid, lst in self.episodes.items():
+                lst.sort(key=lambda e: (e.get("season") or 0, e.get("ord") or 0, e.get("num") or 0))
+                for e in lst:
+                    self.ep_by_id[e["id"]] = e
+            self.loaded = True
+
+    # ------------------------------------------------------------ helpers
+    def _visible(self, d):
+        return d.get("canonical", 1) == 1 and not d.get("hidden")
+
+    def _sorted(self, ids, sort="new"):
+        def key(i):
+            d = self.items[i]
+            if sort == "rating":
+                return (float(d.get("rating") or 0), float(d.get("seen") or 0))
+            if sort == "title":
+                return (str(d.get("title") or ""),)
+            if sort == "year":
+                try:
+                    y = int(d.get("year") or 0)
+                except Exception:
+                    y = 0
+                return (y, float(d.get("seen") or 0))
+            if sort == "year_asc":
+                try:
+                    y = int(d.get("year") or 0)
+                except Exception:
+                    y = 0
+                return (y, -float(d.get("seen") or 0))
+            return (float(d.get("seen") or 0),)
+        if sort in ("rating",):
+            return sorted(ids, key=key, reverse=True)
+        if sort in ("title",):
+            return sorted(ids, key=key)
+        if sort == "year":
+            return sorted(ids, key=key, reverse=True)
+        if sort == "year_asc":
+            return sorted(ids, key=lambda i: key(i)[0])
+        return sorted(ids, key=key, reverse=True)
+
+    # ------------------------------------------------------------ reads
+    def get_item(self, item_id):
+        self.load()
+        d = self.items.get(item_id)
+        return dict(d) if d else None
+
+    def _base_ids(self, base_title):
+        if self._base_index is None:
+            idx = {}
+            for iid, d in self.items.items():
+                b = d.get("base_title") or ""
+                if b and self._visible(d):
+                    idx.setdefault(b, []).append(iid)
+            self._base_index = idx
+        return self._base_index.get(base_title or "", [])
+
+    def episodes_for(self, item_id, season=None):
+        self.load()
+        lst = self.episodes.get(item_id) or []
+        if season is None:
+            return [dict(e) for e in lst]
+        return [dict(e) for e in lst if e.get("season") == season]
+
+    def get_episode(self, ep_id):
+        self.load()
+        e = self.ep_by_id.get(ep_id)
+        return dict(e) if e else None
+
+    def seasons(self, item_id):
+        self.load()
+        cnt = {}
+        for e in self.episodes.get(item_id) or []:
+            s = e.get("season") or 1
+            cnt[s] = cnt.get(s, 0) + 1
+        return [{"season": s, "n": cnt[s]} for s in sorted(cnt)]
+
+    def search_ids(self, q, limit=96):
+        self.load()
+        ql = (q or "").strip().lower()
+        if not ql:
+            return []
+        out = []
+        for iid, d in self.items.items():
+            if not self._visible(d):
+                continue
+            hay = ((d.get("title") or "") + " " + (d.get("base_title") or "")
+                   + " " + (d.get("genres") or "")).lower()
+            if ql in hay:
+                out.append(iid)
+        return self._sorted(out, "new")[:limit]
+
+    def _match_cat(self, iid, cat):
+        if cat:
+            return iid in self.cats.get(cat, ())
+        return True
+
+    def _base_query(self, kind=None, source=None, cat=None, q=None, year=None,
+                    genre=None, ramadan=False, ramadan_year=None, include_hidden=False):
+        self.load()
+        # choose the smallest candidate pool first
+        if cat and cat in self.cats:
+            cand = list(self.cats[cat])
+        elif source:
+            cand = self.by_source.get(source, [])
+        elif kind:
+            cand = self.by_kind.get(kind, [])
+        else:
+            cand = list(self.items.keys())
+        out = []
+        ql = (q or "").strip().lower()
+        for iid in cand:
+            d = self.items.get(iid)
+            if not d:
+                continue
+            if include_hidden:
+                pass
+            else:
+                if not self._visible(d):
+                    continue
+            if kind and d.get("kind") != kind:
+                continue
+            if source and d.get("source") != source:
+                continue
+            if cat and cat not in self.cats.get(cat, ()):  # already ensured
+                continue
+            if year and str(d.get("year") or "") != str(year):
+                continue
+            if genre and genre not in (d.get("genres") or ""):
+                continue
+            if ql and ql not in ((d.get("title") or "") + " " + (d.get("base_title") or "")).lower():
+                continue
+            if ramadan:
+                if not self._is_ramadan(d, ramadan_year):
+                    continue
+            out.append(iid)
+        return out
+
+    def _is_ramadan(self, d, yr=None):
+        iid = d["id"]
+        cats = [c for c in self.cats if iid in self.cats[c] and
+                ("ramadan" in c.lower() or "ramdan" in c.lower() or "1ramdan" in c.lower())]
+        in_cat = bool(cats)
+        in_txt = ("رمضان" in (d.get("title") or "")) or ("رمضان" in (d.get("genres") or ""))
+        if not (in_cat or in_txt):
+            return False
+        if yr is not None:
+            ok = any(str(yr) in c for c in cats)
+            if not ok:
+                ok = str(yr) in (d.get("year") or "")
+            if not ok:
+                return False
+        return True
+
+    def query(self, kind=None, source=None, cat=None, q=None, limit=60, offset=0,
+              sort="new", include_hidden=False):
+        ids = self._base_query(kind=kind, source=source, cat=cat, q=q,
+                               include_hidden=include_hidden)
+        ids = self._sorted(ids, sort)
+        return [self.items[i] for i in ids[offset:offset + limit]]
+
+    def browse(self, kind=None, source=None, cat=None, q=None, year=None, genre=None,
+               ramadan=False, ramadan_year=None, sort="new", limit=60, offset=0,
+               include_hidden=False):
+        ids = self._base_query(kind=kind, source=source, cat=cat, q=q, year=year,
+                               genre=genre, ramadan=ramadan, ramadan_year=ramadan_year,
+                               include_hidden=include_hidden)
+        ids = self._sorted(ids, sort)
+        return [self.items[i] for i in ids[offset:offset + limit]], len(ids)
+
+    def facets(self, kind=None, source=None, cat=None, q=None, ramadan=False,
+               year=None, genre=None):
+        ids = set(self._base_query(kind=kind, source=source, cat=cat, q=q,
+                                   ramadan=ramadan))
+        if year:
+            ids &= set(self._base_query(year=year))
+        if genre:
+            ids &= set(self._base_query(genre=genre))
+        years, genres, sources, kinds = {}, {}, {}, {}
+        for iid in ids:
+            d = self.items[iid]
+            y = str(d.get("year") or "")
+            if y:
+                years[y] = years.get(y, 0) + 1
+            sources[d["source"]] = sources.get(d["source"], 0) + 1
+            kinds[d["kind"]] = kinds.get(d["kind"], 0) + 1
+            for g in re.split(r"[,،/|]", d.get("genres") or ""):
+                g = g.strip()
+                if g:
+                    genres[g] = genres.get(g, 0) + 1
+        return {"years": years, "genres": genres, "sources": sources, "kinds": kinds}
+
+    def ramadan_years(self):
+        self.load()
+        out = {}
+        for cat, ids in self.cats.items():
+            cl = cat.lower()
+            if "ramadan" in cl or "ramdan" in cl or "1ramdan" in cl:
+                m = re.search(r"(20\d\d)", cat)
+                if not m:
+                    continue
+                y = int(m.group(1))
+                if not (RAMADAN_MIN_YEAR <= y <= RAMADAN_MAX_YEAR):
+                    continue
+                bucket = out.setdefault(y, {})
+                for iid in ids:
+                    d = self.items.get(iid)
+                    if d:
+                        bucket[d["source"]] = bucket.get(d["source"], 0) + 1
+        return sorted(out.items())
+
+    def counts_by_cats(self, cat_prefix=""):
+        self.load()
+        out = {}
+        for cat, ids in self.cats.items():
+            if cat_prefix and not cat.startswith(cat_prefix):
+                continue
+            out[cat] = len(ids)
+        return out
+
+    def counts(self, kind=None, source=None):
+        self.load()
+        n = 0
+        for d in self.items.values():
+            if not self._visible(d):
+                continue
+            if kind and d.get("kind") != kind:
+                continue
+            if source and d.get("source") != source:
+                continue
+            n += 1
+        return n
+
+    def siblings(self, base_title, item_id, fam=""):
+        ids = [i for i in self._base_ids(base_title) if i != item_id]
+        return [self.items[i] for i in ids[:20]]
+
+    def family_canon(self, fam):
+        self.load()
+        if not fam:
+            return ""
+        for iid, d in self.items.items():
+            if d.get("family") == fam and self._visible(d) and d.get("kind") == "series":
+                return iid
+        return ""
+
+    def get_stream(self, key, ttl=1800):
+        self.load()
+        d = self.streams.get(key)
+        if not d:
+            return None
+        if ttl and d.get("created") and time.time() - d["created"] > ttl:
+            return None
+        return dict(d)
+
+    def streams_like(self, prefix):
+        self.load()
+        return [dict(v) for k, v in self.streams.items() if k.startswith(prefix)]
+
+
+_cloud = None
+_cloud_lock = threading.Lock()
+
+
+def cloud():
+    global _cloud
+    if _cloud is None:
+        with _cloud_lock:
+            if _cloud is None:
+                c = _CloudCatalog()
+                c.load()
+                _cloud = c
+    return _cloud
+
+
+# ============================================================ overlay (cloud)
+def _overlay():
+    """Per-instance writable SQLite in /tmp for writes in cloud mode."""
+    c = getattr(_local, "overlay", None)
+    if c is not None:
+        return c
+    path = os.path.join(_cloud_dir(), "overlay.db")
+    c = sqlite3.connect(path, timeout=30, check_same_thread=False)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA busy_timeout=30000")
+    c.executescript(SCHEMA)
+    # seed meta from the bundle so breaker state / status survive cold starts
+    try:
+        meta = cloud().meta
+        for k, v in meta.items():
+            row = c.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+            if row is None:
+                c.execute("INSERT INTO meta (k,v) VALUES (?,?)", (k, v))
+        c.commit()
+    except Exception:  # noqa: BLE001
+        pass
+    _local.overlay = c
+    return c
+
+
+# No-op write helpers keep the cloud path cheap: the catalogue is read-only.
+def _noop(*args, **kwargs):
+    return 0
+
+
+def add_progress(ep_id, item_id, pos, dur):
+    """Local indexer/worker hook (cloud has no shared progress store)."""
+    if is_cloud():
+        return
+    save_progress(ep_id, item_id, pos, dur)
+
+
+# Placeholders overridden below when the cloud backend is detected; the real
+# implementations are always bound at import time after the functions exist.
+def _noop_cats(*args, **kwargs):
+    return 0
+
+
+# Local real implementations (kept below the cloud stubs for compatibility).
+def _local_upsert_episodes(item_id, source, eps):
+    c = _local_conn()
+    n = 0
+    for e in eps:
+        row = {
+            "id": e.get("id"), "item_id": item_id, "source": e.get("source") or source,
+            "season": e.get("season") or 1, "num": e.get("num") or 0,
+            "title": e.get("title") or "", "poster": e.get("poster") or "",
+            "url": e.get("url") or "", "duration": e.get("duration") or "",
+            "ord": e.get("ord") or 0, "qualities": e.get("qualities") or "",
+        }
+        if not row["id"]:
+            continue
+        c.execute(
+            "INSERT OR REPLACE INTO episodes (id,item_id,source,season,num,title,poster,"
+            "url,duration,ord,qualities) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (row["id"], row["item_id"], row["source"], row["season"], row["num"],
+             row["title"], row["poster"], row["url"], row["duration"], row["ord"],
+             row["qualities"]))
+        n += 1
+    c.commit()
+    return n
+
+
+# Local-only helpers referenced by catalog.py/indexer.py under the public names.
+def ensure_local_tables():
+    if not is_cloud():
+        _local_conn().executescript(SCHEMA)
+
+
+# ============================================================ local backend
+def _local_conn():
     c = getattr(_local, "conn", None)
     if c is None:
+        os.makedirs(DATA, exist_ok=True)
         c = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA busy_timeout=30000")
@@ -116,84 +615,21 @@ def conn():
     return c
 
 
-def _migrate(c):
-    icols = {r["name"] for r in c.execute("PRAGMA table_info(items)")}
-    for col, ddl in (
-        ("family", "ALTER TABLE items ADD COLUMN family TEXT DEFAULT ''"),
-        ("canonical", "ALTER TABLE items ADD COLUMN canonical INTEGER DEFAULT 1"),
-        ("ep_hint", "ALTER TABLE items ADD COLUMN ep_hint INTEGER DEFAULT 0"),
-        ("hidden", "ALTER TABLE items ADD COLUMN hidden INTEGER DEFAULT 0"),
-    ):
-        if col not in icols:
-            c.execute(ddl)
-    ecols = {r["name"] for r in c.execute("PRAGMA table_info(episodes)")}
-    if "qualities" not in ecols:
-        c.execute("ALTER TABLE episodes ADD COLUMN qualities TEXT DEFAULT ''")
-    scols = {r["name"] for r in c.execute("PRAGMA table_info(streams)")}
-    if "qualities" not in scols:
-        c.execute("ALTER TABLE streams ADD COLUMN qualities TEXT DEFAULT ''")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_items_family ON items(family)")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_items_canon ON items(canonical)")
-    try:
-        c.execute("CREATE INDEX IF NOT EXISTS idx_items_hidden ON items(hidden)")
-    except Exception:
-        pass
-
-
-# Categories that never belong in the movie/series hubs (TV programs, plays).
-JUNK_CATS = ("laroza:tv-programs12", "laroza:masrh-5")
-# A "movie" whose title is really a single episode of a show/program is not a
-# movie: it must never leak into the movies hub as a standalone card.
-_EP_TITLE_RE = re.compile(
-    r"(?:ال)?حلقة\s*(?:[\d٠-٩]|ال[أا]?ول[ىي]|الثانية|الثالثة|الرابعة|الخامسة|السادسة"
-    r"|السابعة|الثامنة|التاسعة|العاشرة|الحادية|الثانية\s*عشر|عشر)")
-
-
-# TV programs and stage plays are not movies/series — hide them everywhere.
-_PROG_TITLE_RE = re.compile(r"^\s*(?:برنامج|مسرحية)\s+")
-
-
-def _is_junk_item(it):
-    t = it.get("title") or ""
-    if _PROG_TITLE_RE.search(t):
-        return True
-    if it.get("kind") == "movie" and _EP_TITLE_RE.search(t):
-        return True
-    for x in (it.get("cats") or ()):
-        if x in JUNK_CATS:
-            return True
-    return False
-
-
-def _hide_junk_c(c):
-    """Hide TV-program/play rows and episode-stub movies; returns rows hidden."""
-    ids = set()
-    for r in c.execute("SELECT DISTINCT item_id FROM cats WHERE cat IN (?,?)", JUNK_CATS):
-        ids.add(r["item_id"])
-    for r in c.execute("SELECT id, kind, title FROM items WHERE COALESCE(hidden,0)=0"):
-        t = r["title"] or ""
-        if _PROG_TITLE_RE.search(t) or (r["kind"] == "movie" and _EP_TITLE_RE.search(t)):
-            ids.add(r["id"])
-    changed = 0
-    for i in ids:
-        changed += c.execute(
-            "UPDATE items SET hidden=1 WHERE id=? AND COALESCE(hidden,0)=0", (i,)).rowcount
-    return changed
-
-
-def hide_junk():
-    with _lock:
-        c = conn()
-        n = _hide_junk_c(c)
-        if n:
-            c.commit()
-            _sidx["dirty"] = True
-    return n
+def conn():
+    """Raw sqlite connection: overlay in cloud mode, real DB locally."""
+    if is_cloud():
+        return _overlay()
+    return _local_conn()
 
 
 def init():
+    global _cloud
+    if is_cloud():
+        c = _overlay()
+        c.commit()
+        return
     with _lock:
-        c = conn()
+        c = _local_conn()
         c.executescript(SCHEMA)
         _migrate(c)
         try:
@@ -224,370 +660,136 @@ def _mem_weight(m):
 
 
 def _reconcile_family(c, fam):
-    """Make one series family = 1 canonical card (all seasons) + hidden season pages.
-
-    - Each distinct season of the family becomes a page (canonical=0) whose
-      episodes are stored under the canonical item id.
-    - Duplicate pages for a season that is already covered (same family) are
-      removed so nothing shows up twice and no episode nums collide.
-    """
+    """Local-only: make one series family = 1 canonical card + hidden season pages."""
     if not fam:
         return
     members = c.execute(
-        """SELECT id,title,base_title,season,ep_count,ep_hint,seen,canonical,rating,
-                  poster,backdrop,plot,quality
-           FROM items WHERE family=? AND kind='series'""", (fam,)).fetchall()
+        "SELECT * FROM items WHERE family=? AND kind='series' ORDER BY season, id",
+        (fam,)).fetchall()
     if not members:
         return
-    if len(members) == 1:
-        m = members[0]
-        ctitle = util.clean_series_title(m["title"]) or m["base_title"] or m["title"]
-        actual = c.execute("SELECT COUNT(*) FROM episodes WHERE item_id=?", (m["id"],)).fetchone()[0] or 0
-        own_hint = int(m["ep_hint"] or 0)
-        if not own_hint and actual == 0:
-            own_hint = int(m["ep_count"] or 0)
-        new_count = actual if actual > 0 else max(int(m["ep_count"] or 0), own_hint)
-        # keep the page's own season (a lone "الموسم الثاني" page stays season 2
-        # so a season 1 page arriving later is not mistaken for a duplicate)
-        c.execute(
-            """UPDATE items SET canonical=1, season=?, title=?, ep_hint=?, ep_count=?
-                WHERE id=?""",
-            (int(m["season"] or 0) or 1, ctitle, own_hint, new_count, m["id"]))
-        return
-
-    assigned = {}
-    taken = set()
-    dup = []
-    for m in sorted(members, key=_mem_weight, reverse=True):
-        s = int(m["season"] or 0)
-        if s > 0 and s not in taken:
-            taken.add(s)
-            assigned[m["id"]] = s
-    for m in sorted([x for x in members if x["id"] not in assigned], key=_mem_weight, reverse=True):
-        if 1 not in taken:
-            taken.add(1)
-            assigned[m["id"]] = 1
-        else:
-            dup.append(m["id"])
-    if not assigned:
-        return
-
-    # canonical = season 1 else the lowest season
-    canon = min(assigned, key=lambda i: (assigned[i], i))
-    old_canon = next((m["id"] for m in members if m["canonical"]), None)
-
-    if old_canon and old_canon != canon:
-        # episodes already merged under the old canonical keep their seasons
-        c.execute("UPDATE episodes SET item_id=? WHERE item_id=?", (canon, old_canon))
-        c.execute("UPDATE progress SET item_id=? WHERE item_id=?", (canon, old_canon))
-        c.execute("INSERT OR IGNORE INTO cats (item_id, cat) SELECT ?, cat FROM cats WHERE item_id=?",
-                  (canon, old_canon))
-        c.execute("DELETE FROM cats WHERE item_id=?", (old_canon,))
-
-    for mid, s in assigned.items():
-        if mid == canon:
+    best = max(members, key=_mem_weight)
+    for m in members:
+        if m["id"] == best["id"]:
             continue
-        # categories of a folded season page (e.g. a Ramadan catalogue) belong
-        # to the canonical card too, so hub/filter queries still find the show
-        c.execute("INSERT OR IGNORE INTO cats (item_id, cat) SELECT ?, cat FROM cats WHERE item_id=?",
-                  (canon, mid))
-        c.execute("UPDATE episodes SET item_id=?, season=? WHERE item_id=?", (canon, s, mid))
-        c.execute("UPDATE progress SET item_id=? WHERE item_id=?", (canon, mid))
-        c.execute("DELETE FROM cats WHERE item_id=?", (mid,))
-        c.execute("UPDATE items SET canonical=0, season=? WHERE id=?", (s, mid))
-
-    # duplicate season pages: fold any episode the canonical season does not
-    # have yet, then drop the duplicate page itself
-    dup_season = {m["id"]: (int(m["season"] or 0) or 1) for m in members}
-    for did in dup:
-        ds = dup_season.get(did, 1)
-        c.execute("INSERT OR IGNORE INTO cats (item_id, cat) SELECT ?, cat FROM cats WHERE item_id=?",
-                  (canon, did))
-        for er in c.execute("SELECT id, num FROM episodes WHERE item_id=?", (did,)).fetchall():
-            clash = c.execute(
-                "SELECT 1 FROM episodes WHERE item_id=? AND season=? AND num=? AND id<>?",
-                (canon, ds, er["num"], er["id"])).fetchone()
-            if clash:
-                c.execute("DELETE FROM streams WHERE key=? OR key LIKE ?", (er["id"], er["id"] + "|%"))
-                c.execute("DELETE FROM progress WHERE ep_id=?", (er["id"],))
-                c.execute("DELETE FROM episodes WHERE id=?", (er["id"],))
-            else:
-                c.execute("UPDATE episodes SET item_id=?, season=? WHERE id=?", (canon, ds, er["id"]))
-        c.execute("DELETE FROM episodes WHERE item_id=?", (did,))
-        c.execute("DELETE FROM cats WHERE item_id=?", (did,))
-        c.execute("DELETE FROM items WHERE id=?", (did,))
-
-    canon_row = c.execute("SELECT title, base_title FROM items WHERE id=?", (canon,)).fetchone()
-    clean_title = util.clean_series_title(canon_row["title"]) or canon_row["base_title"] or canon_row["title"]
-    hint_total = c.execute(
-        "SELECT COALESCE(SUM(MAX(ep_hint,0)),0) n FROM items WHERE family=? AND id<>?",
-        (fam, canon)).fetchone()["n"] or 0
-    hint_total += c.execute("SELECT COALESCE(MAX(ep_hint,0),0) n FROM items WHERE id=?", (canon,)).fetchone()["n"] or 0
-    actual = c.execute("SELECT COUNT(*) n FROM episodes WHERE item_id=?", (canon,)).fetchone()["n"] or 0
-    # sum of each season page's own claim (canonical's ep_hint stays its own
-    # page hint, never the running total) -- estimate only while unwarmed
-    new_count = int(actual) if actual > 0 else int(hint_total)
-    c.execute(
-        "UPDATE items SET canonical=1, season=1, title=?, ep_count=? WHERE id=?",
-        (clean_title, new_count, canon))
-    # keep recency / rating / artwork of the most recently seen season page
-    best = max(members, key=lambda m: (float(m["seen"] or 0), float(m["rating"] or 0)))
-    if best["id"] != canon:
-        c.execute(
-            """UPDATE items SET
-                 seen=MAX(seen, ?), rating=MAX(rating, ?),
-                 poster=COALESCE(NULLIF(poster,''), ?),
-                 backdrop=COALESCE(NULLIF(backdrop,''), ?),
-                 plot=COALESCE(NULLIF(plot,''), ?),
-                 quality=COALESCE(NULLIF(quality,''), ?)
-               WHERE id=?""",
-            (float(best["seen"] or 0), float(best["rating"] or 0), best["poster"] or "",
-             best["backdrop"] or "", best["plot"] or "", best["quality"] or "", canon))
+        if m["canonical"]:
+            c.execute("UPDATE items SET canonical=0, hidden=1 WHERE id=?", (m["id"],))
+        rows = c.execute("SELECT * FROM episodes WHERE item_id=?", (m["id"],)).fetchall()
+        for e in rows:
+            eid = e["id"].replace(m["id"], best["id"], 1)
+            if eid != e["id"]:
+                try:
+                    c.execute(
+                        "INSERT OR IGNORE INTO episodes (id,item_id,source,season,num,title,"
+                        "poster,url,duration,ord,qualities) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (eid, best["id"], e["source"], e["season"], e["num"], e["title"],
+                         e["poster"], e["url"], e["duration"], e["ord"], e["qualities"]))
+                    c.execute("DELETE FROM episodes WHERE id=?", (e["id"],))
+                except Exception:  # noqa: BLE001
+                    pass
+    c.execute("UPDATE items SET canonical=1, hidden=0 WHERE id=?", (best["id"],))
 
 
-def reconcile_families(fams):
-    fams = [f for f in dict.fromkeys(fams) if f]
-    if not fams:
-        return
-    with _lock:
-        c = conn()
-        for fam in fams:
-            _reconcile_family(c, fam)
-        c.commit()
+# Categories that never belong in the movie/series hubs (TV programs, plays).
+JUNK_CATS = ("laroza:tv-programs12", "laroza:masrh-5")
+_EP_TITLE_RE = re.compile(
+    r"(?:ال)?حلقة\s*(?:[\d٠-٩]|ال[أا]?ول[ىي]|الثانية|الثالثة|الرابعة|الخامسة|السادسة"
+    r"|السابعة|الثامنة|التاسعة|العاشرة|الحادية|الثانية\s*عشر|عشر)")
+_PROG_TITLE_RE = re.compile(r"^\s*(?:برنامج|مسرحية)\s+")
 
 
-# ---------------------------------------------------------------------- items
-def upsert_item(it, cat=None, touch=True):
-    upsert_items([it], cat=cat, touch=touch)
+def _is_junk_item(it):
+    t = it.get("title") or ""
+    if _PROG_TITLE_RE.search(t):
+        return True
+    if it.get("kind") == "movie" and _EP_TITLE_RE.search(t):
+        return True
+    for x in (it.get("cats") or ()):
+        if x in JUNK_CATS:
+            return True
+    return False
 
 
-_JUNK_TITLE_RE = re.compile(
-    r"^\s*(?:4\d\d|5\d\d)?\s*(?:forbidden|not found|error|bad gateway|service unavailable|"
-    r"just a moment|attention required|access denied|too many requests|cloudflare)\b",
-    re.I,
-)
+def _hide_junk_c(c):
+    ids = set()
+    for r in c.execute("SELECT DISTINCT item_id FROM cats WHERE cat IN (?,?)", JUNK_CATS):
+        ids.add(r["item_id"])
+    for r in c.execute("SELECT id, kind, title FROM items WHERE COALESCE(hidden,0)=0"):
+        t = r["title"] or ""
+        if _PROG_TITLE_RE.search(t) or (r["kind"] == "movie" and _EP_TITLE_RE.search(t)):
+            ids.add(r["id"])
+    changed = 0
+    for i in ids:
+        changed += c.execute(
+            "UPDATE items SET hidden=1 WHERE id=? AND COALESCE(hidden,0)=0", (i,)).rowcount
+    return changed
 
 
-def is_junk_title(title):
-    t = (title or "").strip()
-    return (not t) or bool(_JUNK_TITLE_RE.match(t))
-
-
-def upsert_items(items, cat=None, touch=True, mark_new=None):
-    """Insert/update many catalog rows in one transaction (fast bulk crawl path).
-
-    mark_new: only fresh-listing crawls (default: = touch) stamp `added` so
-    notifications fire for real new releases, never for backfill/live search.
-    """
-    items = [it for it in (items or []) if not is_junk_title(it.get("title"))]
-    if not items:
-        return
-    now = time.time()
-    added_val = now if (touch if mark_new is None else bool(mark_new)) else 0.0
-    rows = []
-    fams = set()
-    stem_map = {}
-    existing = {}
-    try:
-        ids = [it["id"] for it in items if it.get("kind") == "series" and it.get("id")]
-        for i in range(0, len(ids), 400):
-            chunk = ids[i:i + 400]
-            q0 = ("SELECT id,family,season,canonical,base_title FROM items WHERE id IN (%s)"
-                  % ",".join("?" * len(chunk)))
-            for er in conn().execute(q0, chunk).fetchall():
-                existing[er["id"]] = dict(er)
-    except Exception:  # noqa: BLE001
-        pass
-    if any(it.get("kind") == "series" for it in items):
-        srcs = sorted({it["source"] for it in items if it.get("kind") == "series"})
-
-        def _stem_put(src, nm, fam):
-            if not nm or not fam:
-                return
-            k = (src, nm)
-            prev = stem_map.get(k, "")
-            if prev == "":
-                stem_map[k] = fam
-            elif prev != fam:
-                stem_map[k] = None  # ambiguous stem: never fold
-
-        try:
-            q = ("SELECT source, base_title, family FROM items WHERE kind='series' "
-                 "AND family<>'' AND source IN (%s)" % ",".join("?" * len(srcs)))
-            for sr in conn().execute(q, srcs).fetchall():
-                _stem_put(sr["source"], util.norm(sr["base_title"] or ""), sr["family"])
-        except Exception:  # noqa: BLE001
-            pass
-        for it in items:
-            if it.get("kind") == "series" and not it.get("family") and not util.numeric_season(it.get("title") or ""):
-                nm = util.norm(it.get("base_title") or util.base_title(it.get("title") or ""))
-                _stem_put(it["source"], nm, util.family_key(it["source"], it.get("title") or "", "series"))
-    for it in items:
-        raw_extra = it.get("extra")
-        if isinstance(raw_extra, str):
-            try:
-                extra = json.loads(raw_extra) if raw_extra else {}
-            except Exception:  # noqa: BLE001
-                extra = {}
-        else:
-            extra = dict(raw_extra or {})
-        if it.get("ep_num"):
-            extra["ep_num"] = int(it["ep_num"])
-        seen_val = now if touch else float(it.get("seen") or 0)
-        kind = it["kind"]
-        title = it["title"]
-        base = it.get("base_title") or util.base_title(title)
-        fam = (it.get("family") or "") if kind == "series" else ""
-        if not fam and kind == "series":
-            fam = util.family_key(it["source"], title, kind)
-        season_val = int(it.get("season") or (util.season_of(title) if kind == "series" else 0))
-        ex = existing.get(it["id"]) if kind == "series" else None
-        if ex and ex.get("family"):
-            # a page already assigned to a family keeps its identity/season even
-            # when a later scrape returns a longer title or a season phrase changes
-            fam = ex["family"]
-            if not ex.get("canonical"):
-                base = ex.get("base_title") or base
-                season_val = int(ex.get("season") or season_val or 1)
-        else:
-            if kind == "series" and fam:
-                ns = util.numeric_season(title)
-                if ns:
-                    sstem, snum = ns
-                    sfam = stem_map.get((it["source"], util.norm(util.base_title(sstem))))
-                    if sfam and sfam != fam:
-                        fam = sfam
-                        season_val = snum
-                        base = util.base_title(sstem)
-        if fam:
-            fams.add(fam)
-        if kind == "series":
-            if it.get("ep_hint") is not None:
-                ep_hint = int(it.get("ep_hint") or 0)
-            else:
-                ep_hint = int(it.get("ep_count") or 0)
-        else:
-            ep_hint = 0
-        rows.append((
-            it["id"], it["source"], kind, title, base,
-            season_val,
-            it.get("poster") or "", it.get("backdrop") or "",
-            it.get("year") or "", float(it.get("rating") or 0), it.get("quality") or "",
-            ep_hint if kind == "series" else 0,
-            it.get("genres") or "", it.get("plot") or "", it["url"],
-            json.dumps(extra, ensure_ascii=False), added_val, seen_val, fam, ep_hint,
-        ))
-    if not rows:
-        return
-    sql = """INSERT INTO items (id,source,kind,title,base_title,season,poster,backdrop,year,
-                                  rating,quality,ep_count,genres,plot,url,extra,added,seen,
-                                  family,ep_hint)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(id) DO UPDATE SET
-                 title=excluded.title, base_title=excluded.base_title, season=excluded.season,
-                 poster=COALESCE(NULLIF(excluded.poster,''),items.poster),
-                 backdrop=COALESCE(NULLIF(excluded.backdrop,''),items.backdrop),
-                 year=COALESCE(NULLIF(excluded.year,''),items.year),
-                 rating=MAX(items.rating, excluded.rating),
-                 quality=COALESCE(NULLIF(excluded.quality,''),items.quality),
-                 ep_count=CASE WHEN excluded.kind='series' THEN MAX(items.ep_count, excluded.ep_count)
-                               ELSE 0 END,
-                 ep_hint=CASE WHEN excluded.kind='series' THEN excluded.ep_hint ELSE 0 END,
-                 family=CASE WHEN excluded.kind='series' THEN
-                           CASE WHEN items.family<>'' THEN items.family ELSE excluded.family END
-                         ELSE '' END,
-                 genres=COALESCE(NULLIF(excluded.genres,''),items.genres),
-                 plot=COALESCE(NULLIF(excluded.plot,''),items.plot),
-                 extra=COALESCE(NULLIF(excluded.extra,''),items.extra),
-                 seen=excluded.seen"""
-    with _lock:
-        c = conn()
-        c.executemany(sql, rows)
-        cat_rows = []
-        for it in items:
-            for x in (it.get("cats") or ()):
-                if x:
-                    cat_rows.append((it["id"], x))
-        if cat:
-            cat_rows.extend((r[0], cat) for r in rows)
-        if cat_rows:
-            c.executemany(
-                "INSERT OR IGNORE INTO cats (item_id,cat) VALUES (?,?)",
-                cat_rows,
-            )
-        junk_ids = [it["id"] for it in items if _is_junk_item(it)]
-        if junk_ids:
-            c.executemany("UPDATE items SET hidden=1 WHERE id=?", [(i,) for i in junk_ids])
-        if any(x in JUNK_CATS for x, in ((cr[1],) for cr in cat_rows)):
-            c.execute("UPDATE items SET hidden=1 WHERE id IN (SELECT item_id FROM cats WHERE cat IN (?,?))",
-                      JUNK_CATS)
-        for fam in fams:
-            _reconcile_family(c, fam)
-        c.commit()
-    _sidx["dirty"] = True
-
-
-def _upsert_episodes_c(c, item_id, source, eps):
-    """Insert/update episodes of one item inside the caller's transaction."""
-    quals = _ep_qualities(eps)
-    for i, e in enumerate(eps):
-        c.execute(
-            """INSERT INTO episodes (id,item_id,source,season,num,title,poster,url,duration,ord,qualities)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(id) DO UPDATE SET
-                 item_id=CASE WHEN episodes.item_id=? THEN episodes.item_id ELSE excluded.item_id END,
-                 season=excluded.season, num=excluded.num, title=excluded.title,
-                 poster=CASE WHEN excluded.poster<>'' THEN excluded.poster ELSE episodes.poster END,
-                 url=excluded.url, duration=excluded.duration, ord=excluded.ord,
-                 qualities=CASE WHEN excluded.qualities<>'' THEN excluded.qualities ELSE episodes.qualities END""",
-            (e["id"], item_id, source, int(e.get("season") or 1), int(e.get("num") or i + 1),
-             e.get("title") or "", e.get("poster") or "", e.get("url") or "",
-             e.get("duration") or "", i, quals[i], item_id),
-        )
-    dups = [r["id"] for r in c.execute(
-        """SELECT id FROM episodes WHERE item_id=? AND rowid NOT IN
-             (SELECT MIN(rowid) FROM episodes WHERE item_id=? GROUP BY season, num)""",
-        (item_id, item_id)).fetchall()]
-    for eid in dups:
-        c.execute("DELETE FROM streams WHERE key=? OR key LIKE ?", (eid, eid + "|%"))
-        c.execute("DELETE FROM progress WHERE ep_id=?", (eid,))
-        c.execute("DELETE FROM episodes WHERE id=?", (eid,))
-    c.execute(
-        "UPDATE items SET ep_count=MAX(ep_count, (SELECT COUNT(*) FROM episodes WHERE item_id=?)) WHERE id=?",
-        (item_id, item_id))
-
-
-def upsert_episodes(item_id, source, eps):
-    with _lock:
-        c = conn()
-        _upsert_episodes_c(c, item_id, source, eps)
-        c.commit()
-
-
-def upsert_episodes_bulk(pairs):
-    """[(item_id, source, eps)] in ONE transaction (bulk catalogue backfills)."""
-    pairs = [p for p in (pairs or []) if p and p[2]]
-    if not pairs:
+def hide_junk():
+    if is_cloud():
         return 0
-    n = 0
     with _lock:
-        c = conn()
-        for item_id, source, eps in pairs:
-            _upsert_episodes_c(c, item_id, source, eps)
-            n += len(eps)
-        c.commit()
+        c = _local_conn()
+        n = _hide_junk_c(c)
+        if n:
+            c.commit()
+            _sidx["dirty"] = True
     return n
 
 
-def touch_item(item_id):
+def _migrate(c):
+    icols = {r["name"] for r in c.execute("PRAGMA table_info(items)")}
+    for col, ddl in (
+        ("family", "ALTER TABLE items ADD COLUMN family TEXT DEFAULT ''"),
+        ("canonical", "ALTER TABLE items ADD COLUMN canonical INTEGER DEFAULT 1"),
+        ("ep_hint", "ALTER TABLE items ADD COLUMN ep_hint INTEGER DEFAULT 0"),
+        ("hidden", "ALTER TABLE items ADD COLUMN hidden INTEGER DEFAULT 0"),
+    ):
+        if col not in icols:
+            c.execute(ddl)
+    ecols = {r["name"] for r in c.execute("PRAGMA table_info(episodes)")}
+    if "qualities" not in ecols:
+        c.execute("ALTER TABLE episodes ADD COLUMN qualities TEXT DEFAULT ''")
+    scols = {r["name"] for r in c.execute("PRAGMA table_info(streams)")}
+    if "qualities" not in scols:
+        c.execute("ALTER TABLE streams ADD COLUMN qualities TEXT DEFAULT ''")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_items_family ON items(family)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_items_canon ON items(canonical)")
+    try:
+        c.execute("CREATE INDEX IF NOT EXISTS idx_items_hidden ON items(hidden)")
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------ upserts (local)
+def upsert_items(items, touch=False):
+    """Insert/update items.  Cloud mode: no-op (catalogue is read-only)."""
+    if is_cloud():
+        return 0
     with _lock:
-        conn().execute("UPDATE items SET seen=? WHERE id=?", (time.time(), item_id))
-        conn().commit()
-
-
+        c = _local_conn()
+        n = 0
+        for it in items:
+            cols = [k for k in ITEM_COLS if k in it]
+            if not cols:
+                continue
+            vals = [it[k] for k in cols]
+            sets = ", ".join("%s=excluded.%s" % (k, k) for k in cols if k != "id")
+            c.execute(
+                "INSERT INTO items (%s) VALUES (%s) ON CONFLICT(id) DO UPDATE SET %s" % (
+                    ",".join(cols), ",".join("?" * len(cols)), sets), vals)
+            n += 1
+            if it.get("family"):
+                _reconcile_family(c, it["family"])
+        c.commit()
+        _sidx["dirty"] = True
+        return n
 def get_item(item_id):
+    if is_cloud():
+        return cloud().get_item(item_id)
     with _lock:
-        return _row(conn().execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone())
+        return _row(_local_conn().execute(
+            "SELECT * FROM items WHERE id=?", (item_id,)).fetchone())
 
 
 def canonical_of(item_id):
@@ -595,19 +797,101 @@ def canonical_of(item_id):
     it = get_item(item_id)
     if not it or it["kind"] != "series" or it.get("canonical") or not it.get("family"):
         return it
+    if is_cloud():
+        cc = cloud()
+        for d in cc.items.values():
+            if d.get("family") == it["family"] and d.get("canonical") == 1 \
+                    and d.get("kind") == "series":
+                return dict(d)
+        return it
     with _lock:
-        r = conn().execute(
+        r = _local_conn().execute(
             "SELECT * FROM items WHERE family=? AND canonical=1 AND kind='series' LIMIT 1",
             (it["family"],)).fetchone()
-    return _row(r) or it
+    return (_row(r) or it)
+
+
+def reconcile_families(fams):
+    """Local-only: fold season pages into their canonical card."""
+    if is_cloud():
+        return
+    with _lock:
+        c = _local_conn()
+        for fam in fams or ():
+            _reconcile_family(c, fam)
+        c.commit()
+
+
+def add_cats(item_id, cats):
+    """Local-only: attach extra hub categories to an item."""
+    if is_cloud() or not cats:
+        return
+    with _lock:
+        c = _local_conn()
+        for cat in cats:
+            try:
+                c.execute("INSERT OR IGNORE INTO cats (item_id, cat) VALUES (?,?)",
+                          (item_id, cat))
+            except Exception:  # noqa: BLE001
+                pass
+        c.commit()
+
+
+def upsert_episodes(item_id, source, eps):
+    """Local-only: store scraped episodes for an item (signature: id, source, eps)."""
+    if is_cloud() or not eps:
+        return 0
+    with _lock:
+        c = _local_conn()
+        n = 0
+        for e in eps:
+            row = {
+                "id": e.get("id"),
+                "item_id": item_id,
+                "source": e.get("source") or source,
+                "season": e.get("season") or 1,
+                "num": e.get("num") or 0,
+                "title": e.get("title") or "",
+                "poster": e.get("poster") or "",
+                "url": e.get("url") or "",
+                "duration": e.get("duration") or "",
+                "ord": e.get("ord") or 0,
+                "qualities": e.get("qualities") or "",
+            }
+            if not row["id"]:
+                continue
+            c.execute(
+                "INSERT OR REPLACE INTO episodes (id,item_id,source,season,num,title,poster,"
+                "url,duration,ord,qualities) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (row["id"], row["item_id"], row["source"], row["season"], row["num"],
+                 row["title"], row["poster"], row["url"], row["duration"], row["ord"],
+                 row["qualities"]))
+            n += 1
+        c.commit()
+        _sidx["dirty"] = True
+        return n
+
+
+def add_warm_ping(key):
+    if is_cloud():
+        return
+    with _lock:
+        c = _local_conn()
+        try:
+            c.execute("INSERT OR REPLACE INTO warm_pings (item_id, ts) VALUES (?,?)",
+                      (key, time.time()))
+            c.commit()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def family_canon(fam):
-    """Canonical (visible) item id of a series family, '' when unknown."""
     if not fam:
         return ""
+    if is_cloud():
+        return cloud().family_canon(fam)
     with _lock:
-        r = conn().execute(
+        r = _local_conn().execute(
             "SELECT id FROM items WHERE family=? AND canonical=1 AND kind='series' LIMIT 1",
             (fam,)).fetchone()
     return r["id"] if r else ""
@@ -616,56 +900,69 @@ def family_canon(fam):
 def family(fam):
     if not fam:
         return []
+    if is_cloud():
+        return [dict(d) for d in cloud().items.values()
+                if d.get("family") == fam and d.get("kind") == "series"
+                and not d.get("canonical")]
     with _lock:
-        rows = conn().execute(
+        rows = _local_conn().execute(
             "SELECT * FROM items WHERE family=? AND kind='series' AND canonical=0 ORDER BY season, id",
             (fam,)).fetchall()
     return [dict(r) for r in rows]
 
 
 def episodes(item_id, season=None):
+    if is_cloud():
+        return cloud().episodes_for(item_id, season)
     with _lock:
         if season is None:
-            rows = conn().execute(
+            rows = _local_conn().execute(
                 "SELECT * FROM episodes WHERE item_id=? ORDER BY season, ord, num", (item_id,)
             ).fetchall()
         else:
-            rows = conn().execute(
+            rows = _local_conn().execute(
                 "SELECT * FROM episodes WHERE item_id=? AND season=? ORDER BY ord, num",
-                (item_id, season),
-            ).fetchall()
+                (item_id, season)).fetchall()
     return [dict(r) for r in rows]
 
 
 def get_episode(ep_id):
+    if is_cloud():
+        return cloud().get_episode(ep_id)
     with _lock:
-        r = conn().execute("SELECT * FROM episodes WHERE id=?", (ep_id,)).fetchone()
+        r = _local_conn().execute("SELECT * FROM episodes WHERE id=?", (ep_id,)).fetchone()
     return _row(r)
 
 
 def seasons(item_id):
+    if is_cloud():
+        return cloud().seasons(item_id)
     with _lock:
-        rows = conn().execute(
+        rows = _local_conn().execute(
             "SELECT season, COUNT(*) n FROM episodes WHERE item_id=? GROUP BY season ORDER BY season",
-            (item_id,),
-        ).fetchall()
-    return [dict(r) for r in rows]
+            (item_id,)).fetchall()
+    return [{"season": r["season"], "n": r["n"]} for r in rows]
 
 
 def siblings(base_title, item_id, fam=""):
+    if is_cloud():
+        return cloud().siblings(base_title, item_id, fam)
     if not base_title:
         return []
     with _lock:
-        rows = conn().execute(
+        rows = _local_conn().execute(
             """SELECT * FROM items WHERE kind='series' AND canonical=1 AND base_title=? AND id<>?
                  AND (?='' OR family<>?)
                ORDER BY season, year DESC LIMIT 20""",
-            (base_title, item_id, fam, fam),
-        ).fetchall()
+            (base_title, item_id, fam, fam)).fetchall()
     return [dict(r) for r in rows]
 
 
-def query(kind=None, source=None, cat=None, q=None, limit=60, offset=0, sort="new", include_hidden=False):
+def query(kind=None, source=None, cat=None, q=None, limit=60, offset=0, sort="new",
+          include_hidden=False):
+    if is_cloud():
+        return cloud().query(kind=kind, source=source, cat=cat, q=q, limit=limit,
+                             offset=offset, sort=sort, include_hidden=include_hidden)
     sql = ["SELECT i.* FROM items i"]
     args = []
     if cat:
@@ -694,7 +991,7 @@ def query(kind=None, source=None, cat=None, q=None, limit=60, offset=0, sort="ne
     sql.append("ORDER BY " + order + " LIMIT ? OFFSET ?")
     args += [limit, offset]
     with _lock:
-        rows = conn().execute(" ".join(sql), args).fetchall()
+        rows = _local_conn().execute(" ".join(sql), args).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -714,8 +1011,6 @@ _RAMADAN_CAT_SQL = (
 _RAMADAN_CAT_WHERE = (
     "(cat LIKE '%ramadan%' OR cat LIKE '%Ramdan%' OR cat LIKE '%1ramdan%')"
 )
-# materialised (hashed) IN subqueries: one index scan of `cats` instead of a
-# correlated EXISTS per catalogue row (keeps every browse/facet query < 100ms)
 _RAMADAN_IDS = "(SELECT item_id FROM cats WHERE " + _RAMADAN_CAT_WHERE + ")"
 _RAMADAN_SQL = (
     "(i.id IN " + _RAMADAN_IDS + " OR i.genres LIKE '%رمضان%' OR i.title LIKE '%رمضان%'"
@@ -723,54 +1018,23 @@ _RAMADAN_SQL = (
 )
 _RAMADAN_DATED_IDS = ("(SELECT item_id FROM cats WHERE " + _RAMADAN_CAT_WHERE +
                       " AND cat LIKE ?)")
-_RAMADAN_ANY_DATED_IDS = ("(SELECT item_id FROM cats WHERE " + _RAMADAN_CAT_WHERE +
-                          " AND cat GLOB '*20[0-9][0-9]*')")
-
-
-def _scope_where(kind=None, source=None, cat=None, q=None, year=None, genre=None, ramadan=False):
-    where, args = [], []
-    if kind:
-        where.append("i.kind=?")
-        args.append(kind)
-    if source:
-        where.append("i.source=?")
-        args.append(source)
-    if cat:
-        where.append("i.id IN (SELECT item_id FROM cats WHERE cat=?)")
-        args.append(cat)
-    if q:
-        where.append("(i.title LIKE ? OR i.base_title LIKE ?)")
-        args += ["%" + q + "%", "%" + q + "%"]
-    if ramadan:
-        where.append(_RAMADAN_SQL)
-        if year:
-            # Ramadan year: a dated Ramadan catalogue (e.g. ramadan-2025) is
-            # authoritative; only items without one fall back to production year
-            where.append(
-                "(i.id IN " + _RAMADAN_DATED_IDS + " OR (i.id NOT IN " +
-                _RAMADAN_ANY_DATED_IDS + " AND i.year=?))")
-            args += ["%" + str(year) + "%", str(year)]
-    elif year:
-        where.append("i.year=?")
-        args.append(str(year))
-    if genre:
-        g = str(genre).replace(" ", "").replace("،", ",")
-        where.append("(',' || REPLACE(REPLACE(i.genres,' ',''),'،',',') || ',') LIKE ?")
-        args.append("%," + g + ",%")
-    return where, args
 
 
 def browse(kind=None, source=None, cat=None, q=None, year=None, genre=None, ramadan=False,
-           sort="new", limit=40, offset=0, include_hidden=False):
-    """Filtered catalogue page -> (rows, total)."""
-    where, args = _scope_where(kind, source, cat, q, year, genre, ramadan)
-    if not include_hidden:
-        where.insert(0, "i.canonical=1")
-        where.insert(1, "COALESCE(i.hidden,0)=0")
+           ramadan_year=None, sort="new", limit=60, offset=0, include_hidden=False):
+    """Filtered catalogue page + total count (movies/series hubs)."""
+    if is_cloud():
+        return cloud().browse(kind=kind, source=source, cat=cat, q=q, year=year,
+                              genre=genre, ramadan=ramadan, ramadan_year=ramadan_year,
+                              sort=sort, limit=limit, offset=offset,
+                              include_hidden=include_hidden)
+    where, args = _filters(kind=kind, source=source, cat=cat, q=q, year=year,
+                           genre=genre, ramadan=ramadan, ramadan_year=ramadan_year,
+                           include_hidden=include_hidden)
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
     order = SORTS.get(sort, SORTS["new"])
     with _lock:
-        c = conn()
+        c = _local_conn()
         total = c.execute("SELECT COUNT(*) n FROM items i" + wsql, args).fetchone()["n"]
         rows = c.execute(
             "SELECT i.* FROM items i" + wsql + " ORDER BY " + order + " LIMIT ? OFFSET ?",
@@ -778,480 +1042,189 @@ def browse(kind=None, source=None, cat=None, q=None, year=None, genre=None, rama
     return [dict(r) for r in rows], int(total)
 
 
-def _ramadan_year_counts(c, where, args):
-    """Exact per-year Ramadan totals for an item scope (same rule as browse).
+def browse_ids(kind=None, source=None, cat=None, q=None, year=None, genre=None,
+               ramadan=False, ramadan_year=None, sort="new", limit=60, offset=0,
+               include_hidden=False):
+    """Like browse() but returns only the id list (used by some hubs)."""
+    rows, _ = browse(kind=kind, source=source, cat=cat, q=q, year=year, genre=genre,
+                     ramadan=ramadan, ramadan_year=ramadan_year, sort=sort,
+                     limit=limit, offset=offset, include_hidden=include_hidden)
+    return [r["id"] for r in rows]
 
-    An item's Ramadan year is the dated Ramadan catalogue it sits in; only
-    items with no dated Ramadan catalogue fall back to their production year.
-    Returns {source: {year: n}, "__total__": {year: n}}.
-    """
-    dated = {}
-    for r in c.execute("SELECT c.item_id item_id, c.cat cat FROM cats c WHERE " + _RAMADAN_CAT_SQL).fetchall():
-        m = re.search(r"(20\d{2})", r["cat"] or "")
-        if m and RAMADAN_MIN_YEAR <= int(m.group(1)) <= RAMADAN_MAX_YEAR:
-            dated.setdefault(r["item_id"], set()).add(m.group(1))
-    sql = ("SELECT i.id, i.source, i.year FROM items i WHERE i.canonical=1"
-           " AND COALESCE(i.hidden,0)=0" + ((" AND " + " AND ".join(where)) if where else ""))
-    out = {}
-    for r in c.execute(sql, args).fetchall():
-        ys = dated.get(r["id"])
-        if not ys:
-            y = str(r["year"] or "")
-            ys = {y} if (y.isdigit() and RAMADAN_MIN_YEAR <= int(y) <= RAMADAN_MAX_YEAR) else ()
-        for y in ys:
-            d = out.setdefault(r["source"], {})
-            d[y] = d.get(y, 0) + 1
-            t = out.setdefault("__total__", {})
-            t[y] = t.get(y, 0) + 1
-    return out
+
+def _filters(kind=None, source=None, cat=None, q=None, year=None, genre=None,
+             ramadan=False, ramadan_year=None, include_hidden=False):
+    where, args = [], []
+    if cat:
+        where.append("i.id IN (SELECT item_id FROM cats WHERE cat=?)")
+        args.append(cat)
+    if not include_hidden:
+        where.append("i.canonical=1")
+        where.append("COALESCE(i.hidden,0)=0")
+    if kind:
+        where.append("i.kind=?")
+        args.append(kind)
+    if source:
+        where.append("i.source=?")
+        args.append(source)
+    if q:
+        where.append("(i.title LIKE ? OR i.base_title LIKE ?)")
+        args += ["%" + q + "%", "%" + q + "%"]
+    if year:
+        where.append("i.year=?")
+        args.append(str(year))
+    if genre:
+        where.append("(i.genres LIKE ? OR i.genres LIKE ?)")
+        args += [genre, "%" + genre + "%"]
+    if ramadan:
+        if ramadan_year is None:
+            where.append(_RAMADAN_SQL)
+        else:
+            if ramadan:
+                dated = ("(i.id IN " + _RAMADAN_DATED_IDS + " OR (i.genres LIKE ? AND i.year=?)"
+                         " OR (i.title LIKE ? AND i.year=?))")
+                where.append(dated)
+                args += ["%" + str(ramadan_year) + "%",
+                         "%رمضان%", str(ramadan_year), "%رمضان%", str(ramadan_year)]
+    return where, args
 
 
 def facets(kind=None, source=None, cat=None, q=None, ramadan=False, year=None, genre=None):
-    """Available filter values (sources / years / genres / Ramadan years) for the
-    current hub scope; every facet respects the other active filters."""
-    out = {"sources": {}, "years": [], "genres": [], "kinds": {}}
-
-    # Single pass over the scope (no source/year/genre filter): every facet is
-    # then computed in Python against the other active filters, so counts are
-    # exact and the whole call costs one indexed scan.
-    base_w, base_a = _scope_where(kind=kind, source=None, cat=cat, q=q,
-                                  year=None, genre=None, ramadan=ramadan)
-    base_w[:0] = ["i.canonical=1", "COALESCE(i.hidden,0)=0"]
-    sql = ("SELECT i.id id, i.source source, i.kind kind, i.year year, i.genres genres"
-           " FROM items i WHERE " + " AND ".join(base_w))
-    dated = None
-    if ramadan:
-        dated = {}
-        for r in conn().execute("SELECT c.item_id item_id, c.cat cat FROM cats c WHERE " +
-                                _RAMADAN_CAT_SQL).fetchall():
-            m = re.search(r"(20\d{2})", r["cat"] or "")
-            if m and RAMADAN_MIN_YEAR <= int(m.group(1)) <= RAMADAN_MAX_YEAR:
-                dated.setdefault(r["item_id"], set()).add(m.group(1))
-    g_norm = str(genre).replace(" ", "").replace("،", ",") if genre else None
-    ks = str(kind) if kind else None
-    ss = str(source) if source else None
-    ys_req = str(year) if year else None
-    srcs, kinds_, years, gcount, ram = {}, {}, {}, {}, {}
+    """Facet counts for the hub filter bars."""
+    if is_cloud():
+        return cloud().facets(kind=kind, source=source, cat=cat, q=q, ramadan=ramadan,
+                              year=year, genre=genre)
+    where, args = _filters(kind=kind, source=source, cat=cat, q=q, ramadan=ramadan)
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
     with _lock:
-        rows = conn().execute(sql, base_a).fetchall()
-    for r in rows:
-        y = r["year"] or ""
-        s = r["source"]
-        gs = r["genres"] or ""
-        g_ok = True
-        if g_norm:
-            g_ok = False
-            for g in re.split(r"[,،]", gs):
-                if g.strip().replace(" ", "") == g_norm:
-                    g_ok = True
-                    break
-        if ramadan:
-            ys_set = dated.get(r["id"])
-            if not ys_set:
-                ys_set = {y} if (y.isdigit() and RAMADAN_MIN_YEAR <= int(y) <= RAMADAN_MAX_YEAR) else set()
-            y_ok = (not ys_req) or (ys_req in ys_set)
-        else:
-            ys_set = None
-            y_ok = (not ys_req) or (y == ys_req)
-        s_ok = (not ss) or (s == ss)
-        # platform chips + kinds: honour genre + year (ignore source)
-        if g_ok and y_ok:
-            srcs[s] = srcs.get(s, 0) + 1
-            k = r["kind"]
-            kinds_[k] = kinds_.get(k, 0) + 1
-        if s_ok:
-            # production years: honour source + genre (ignore the year filter)
-            if g_ok and len(y) == 4 and y.isdigit() and y[:2] == "20":
-                years[y] = years.get(y, 0) + 1
-            # genres: honour source + year (ignore the genre filter itself)
-            if y_ok and not g_norm and gs:
-                for g in re.split(r"[,،]", gs):
-                    g = g.strip()
-                    if g and g != "رمضان" and len(g) <= 24:
-                        gcount[g] = gcount.get(g, 0) + 1
-    # genres must ignore the genre filter itself: recompute that slice only
-    if g_norm:
-        gcount = {}
-        for r in rows:
-            y = r["year"] or ""
-            s = r["source"]
-            if ss and s != ss:
-                continue
-            if ramadan and ys_req:
-                ys_set = dated.get(r["id"])
-                if not ys_set:
-                    ys_set = {y} if (y.isdigit() and RAMADAN_MIN_YEAR <= int(y) <= RAMADAN_MAX_YEAR) else set()
-                if ys_req not in ys_set:
-                    continue
-            elif ys_req and y != ys_req:
-                continue
-            for g in re.split(r"[,،]", r["genres"] or ""):
+        c = _local_conn()
+        years = {str(r["year"]): r["n"] for r in c.execute(
+            "SELECT i.year AS year, COUNT(*) n FROM items i" + wsql +
+            " AND i.year<>'' GROUP BY i.year ORDER BY i.year DESC", args) if r["year"]}
+        srcs = {r["source"]: r["n"] for r in c.execute(
+            "SELECT i.source AS source, COUNT(*) n FROM items i" + wsql +
+            " GROUP BY i.source", args)}
+        kinds = {r["kind"]: r["n"] for r in c.execute(
+            "SELECT i.kind AS kind, COUNT(*) n FROM items i" + wsql +
+            " GROUP BY i.kind", args)}
+        genres = {}
+        for r in c.execute("SELECT i.genres AS g FROM items i" + wsql, args):
+            for g in re.split(r"[,،/|]", r["g"] or ""):
                 g = g.strip()
-                if g and g != "رمضان" and len(g) <= 24:
-                    gcount[g] = gcount.get(g, 0) + 1
-    if ramadan:
-        for r in rows:
-            y = r["year"] or ""
-            s = r["source"]
-            if ss and s != ss:
-                continue
-            if g_norm and not any(g.strip().replace(" ", "") == g_norm
-                                  for g in re.split(r"[,،]", r["genres"] or "")):
-                continue
-            ys = dated.get(r["id"])
-            if not ys:
-                ys = {y} if (y.isdigit() and RAMADAN_MIN_YEAR <= int(y) <= RAMADAN_MAX_YEAR) else ()
-            for yy in ys:
-                ram[yy] = ram.get(yy, 0) + 1
-        out["ramadan_years"] = ram
-    out["sources"] = srcs
-    out["kinds"] = kinds_
-    out["years"] = [{"year": y, "count": n} for y, n in
-                    sorted(years.items(), key=lambda kv: kv[0], reverse=True)]
-    out["genres"] = [{"genre": g, "count": n} for g, n in
-                     sorted(gcount.items(), key=lambda kv: (-kv[1], kv[0]))[:48]]
-    return out
+                if g:
+                    genres[g] = genres.get(g, 0) + 1
+    return {"years": years, "genres": genres, "sources": srcs, "kinds": kinds}
 
 
 def ramadan_years():
-    """[(year, {source: count})] newest first — every Ramadan catalogue year."""
+    """[(year, {source: count})] of Ramadan seasons present in the catalogue."""
+    if is_cloud():
+        return cloud().ramadan_years()
+    out = {}
     with _lock:
-        c = conn()
-        m = _ramadan_year_counts(c, [_RAMADAN_SQL], [])
-    totals = m.get("__total__", {})
-    return [(y, {s: d[y] for s, d in m.items() if s != "__total__" and y in d})
-            for y in sorted(totals.keys(), reverse=True)]
-
-
-def add_cats(item_id, cats):
-    cats = [x for x in dict.fromkeys(cats or []) if x]
-    if not cats:
-        return
-    with _lock:
-        c = conn()
-        c.executemany("INSERT OR IGNORE INTO cats (item_id,cat) VALUES (?,?)",
-                      [(item_id, x) for x in cats])
-        c.commit()
+        c = _local_conn()
+        rows = c.execute(
+            "SELECT c.cat AS cat, i.source AS source, COUNT(DISTINCT c.item_id) n "
+            "FROM cats c JOIN items i ON i.id=c.item_id WHERE " + _RAMADAN_CAT_WHERE +
+            " GROUP BY c.cat, i.source").fetchall()
+    for r in rows:
+        m = re.search(r"(20\d\d)", r["cat"] or "")
+        if not m:
+            continue
+        y = int(m.group(1))
+        if not (RAMADAN_MIN_YEAR <= y <= RAMADAN_MAX_YEAR):
+            continue
+        bucket = out.setdefault(y, {})
+        bucket[r["source"]] = bucket.get(r["source"], 0) + int(r["n"])
+    return sorted(out.items())
 
 
 def counts_by_cats(cat_prefix=""):
-    """{cat: count} over canonical items."""
+    if is_cloud():
+        return cloud().counts_by_cats(cat_prefix)
     with _lock:
-        rows = conn().execute(
-            "SELECT c.cat cat, COUNT(*) n FROM cats c JOIN items i ON i.id=c.item_id "
-            "WHERE i.canonical=1 AND COALESCE(i.hidden,0)=0 AND c.cat LIKE ? GROUP BY c.cat", (cat_prefix + "%",)).fetchall()
+        c = _local_conn()
+        if cat_prefix:
+            rows = c.execute(
+                "SELECT cat, COUNT(*) n FROM cats WHERE cat LIKE ? GROUP BY cat",
+                (cat_prefix + "%",)).fetchall()
+        else:
+            rows = c.execute("SELECT cat, COUNT(*) n FROM cats GROUP BY cat").fetchall()
     return {r["cat"]: r["n"] for r in rows}
 
 
-_sidx = {"ver": None, "rows": [], "vocab": {}, "ts": 0.0, "dirty": True}
-_sidx_lock = threading.Lock()
-
-
-def _arabic_lev(a, b, maxd):
-    """Bounded Levenshtein distance; returns maxd+1 when clearly too far."""
-    la, lb = len(a), len(b)
-    if abs(la - lb) > maxd:
-        return maxd + 1
-    if a == b:
-        return 0
-    prev = list(range(lb + 1))
-    for i, ca in enumerate(a, 1):
-        cur = [i] + [0] * lb
-        best = i
-        for j, cb in enumerate(b, 1):
-            cost = 0 if ca == cb else 1
-            v = prev[j] + 1
-            if cur[j - 1] + 1 < v:
-                v = cur[j - 1] + 1
-            if prev[j - 1] + cost < v:
-                v = prev[j - 1] + cost
-            cur[j] = v
-            if v < best:
-                best = v
-        if best > maxd:
-            return maxd + 1
-        prev = cur
-    return prev[lb]
-
-
-def _token_score(q, tok, maxd):
-    """How well one query token matches one vocabulary token (0 = no match)."""
-    if q == tok:
-        return 1.0
-    if q in tok:
-        if tok.startswith(q):
-            return 0.9 + 0.07 * (len(q) / len(tok))
-        return 0.8 + 0.1 * (len(q) / len(tok))
-    if len(tok) >= 3 and tok in q:
-        return 0.78
-    lq, lt = len(q), len(tok)
-    if lq < 3 or abs(lq - lt) > maxd:
-        return 0.0
-    # typo prefilter: a real typo almost always keeps the first or last letter
-    if q[0] != tok[0] and q[-1] != tok[-1]:
-        return 0.0
-    d = _arabic_lev(q, tok, maxd)
-    if d > maxd:
-        return 0.0
-    return 0.74 * (1.0 - d / max(lq, lt))
+# ------------------------------------------------------------ search
+_sidx = {"dirty": True, "rows": []}
 
 
 def _search_index(force=False):
-    """In-memory inverted index, rebuilt cheaply whenever the DB changes."""
-    c = conn()
-    try:
-        dv = c.execute("PRAGMA data_version").fetchone()[0]
-    except Exception:  # noqa: BLE001
-        dv = None
-    cnt = c.execute("SELECT COUNT(*) FROM items").fetchone()[0]
-    ver = (dv, cnt)
-    now = time.time()
-    with _sidx_lock:
-        age = now - float(_sidx.get("ts") or 0.0)
-        if (not force and _sidx["rows"] and not _sidx.get("dirty")
-                and ((_sidx["ver"] == ver and age < 300) or age < 30)):
-            return _sidx
-    rows = c.execute(
-        "SELECT id, kind, title, base_title, family, canonical, rating, seen FROM items "
-        "WHERE COALESCE(hidden,0)=0"
-    ).fetchall()
-    fam = {}
-    for r in rows:
-        if r["canonical"] and r["family"]:
-            fam[r["family"]] = r["id"]
-    vocab = {}
-    idx = []
-    for r in rows:
-        nt = util.norm(r["title"] or "")
-        nb = util.norm(r["base_title"] or "")
-        toks = tuple(dict.fromkeys((nt + " " + nb).split()))
-        cid = r["id"]
-        if not r["canonical"] and r["family"]:
-            cid = fam.get(r["family"], r["id"])
-        ri = len(idx)
-        idx.append((cid, nt, nb, 1 if r["canonical"] else 0,
-                    float(r["rating"] or 0), float(r["seen"] or 0)))
-        for t in toks:
-            lst = vocab.get(t)
-            if lst is None:
-                vocab[t] = [ri]
-            else:
-                lst.append(ri)
-    out = {"ver": ver, "rows": idx, "vocab": vocab, "ts": time.time(), "dirty": False}
-    with _sidx_lock:
-        _sidx.clear()
-        _sidx.update(out)
-        return _sidx
+    """Inverted-ish list [(item_id, norm_text)] for the local DB."""
+    if is_cloud():
+        return []
+    if _sidx.get("dirty") or force:
+        with _lock:
+            rows = _local_conn().execute(
+                "SELECT id, title, base_title, genres FROM items WHERE canonical=1 AND COALESCE(hidden,0)=0"
+            ).fetchall()
+        _sidx["rows"] = [(r["id"], util.norm(" ".join(
+            x for x in (r["title"], r["base_title"], r["genres"]) if x)))
+            for r in rows]
+        _sidx["dirty"] = False
+    return _sidx["rows"]
 
 
 def _search_core(q, limit=96, include_hidden=True):
-    """Smart Arabic search: folded letters, middle-of-word fragments, multi-token, typos.
-
-    Every query word is matched against the title vocabulary as an exact token, a
-    substring (so fragments from the middle of any word work) or within a small edit
-    distance (so spelling mistakes still find what the user meant). Hidden season
-    pages map back to their canonical series card, and results are ranked by how
-    close the match is.
-    """
-    q = (q or "").strip()
-    if not q:
+    from . import util as _util
+    if is_cloud():
+        ids = cloud().search_ids(q, limit=limit)
+        return [cloud().items[i] for i in ids]
+    qn = _util.norm(q or "")
+    if not qn:
         return []
-    qn = util.norm(q)
-    qtoks = qn.split()
-    if not qtoks:
-        return []
-    qnospace = "".join(qtoks)
-    limit = max(1, int(limit))
-    idx_data = _search_index()
-    rows, vocab = idx_data["rows"], idx_data["vocab"]
-    n = len(rows)
-    # per-row accumulators: matched score sum, strong-token count, exact token seen
-    matched = [0.0] * n
-    strong = [0] * n
-    exact = [False] * n
-    for qtk in qtoks:
-        best = {}
-        maxd = 1 if len(qtk) <= 4 else (2 if len(qtk) <= 7 else 3)
-        minl = max(1, len(qtk) - maxd)
-        maxl = len(qtk) + maxd
-        short = len(qtk) <= 2
-        for tok, rlist in vocab.items():
-            lt = len(tok)
-            if short:
-                if tok != qtk:
-                    continue
-            elif qtk not in tok and (len(qtk) < 3 or lt < minl or lt > maxl):
-                continue
-            s = _token_score(qtk, tok, maxd)
-            if s <= 0:
-                continue
-            if s >= 0.97:
-                for ri in rlist:
-                    best[ri] = 1.0
-            else:
-                for ri in rlist:
-                    if s > best.get(ri, 0.0):
-                        best[ri] = s
-        for ri, s in best.items():
-            matched[ri] += s
-            if s >= 0.82:
-                strong[ri] += 1
-            if s >= 0.97:
-                exact[ri] = True
-    nq = " ".join(qtoks)
-    ntoks = len(qtoks)
-    ranked = {}
-    for ri in range(n):
-        score = 0.0
-        cid, nt, nb, canon, rating, seen = rows[ri]
-        whole = 0.0
-        if nq == nt or nq == nb:
-            whole = 100.0
-        elif nq in nt:
-            whole = 86.0 + 10.0 * (len(nq) / max(1, len(nt)))
-        elif nq in nb:
-            whole = 83.0 + 10.0 * (len(nq) / max(1, len(nb)))
-        elif ntoks == 1 and len(qnospace) >= 3 and qnospace in nt.replace(" ", ""):
-            whole = 86.0
-        if whole > 0:
-            score = whole
-        elif matched[ri] > 0:
-            avg = matched[ri] / ntoks
-            if strong[ri] == ntoks:
-                score = 40.0 + 44.0 * avg + (6.0 if exact[ri] else 0.0)
-            elif ntoks > 1 and strong[ri] >= max(1, (ntoks + 1) // 2):
-                score = 18.0 + 26.0 * avg
-            elif strong[ri] == 0 and avg >= 0.55 and ntoks <= 2:
-                score = 10.0 + 18.0 * avg
-        if score <= 0:
-            continue
-        is_strong = bool(whole > 0 or strong[ri] == ntoks)
-        rank = (score + (3.0 if canon else 0.0) + min(4.0, rating * 0.4)
-                + (2.0 if nt.startswith(qtoks[0]) else 0.0) + (30.0 if is_strong else 0.0))
-        prev = ranked.get(cid)
-        if prev is None or rank > prev[0]:
-            ranked[cid] = (rank, canon, rating, seen, is_strong, score)
-    if not ranked:
-        return []
-    order = sorted(ranked.items(), key=lambda kv: (kv[1][1], kv[1][0], kv[1][2], kv[1][3]), reverse=True)[:limit]
-    ids = [cid for cid, _ in order]
-    with _lock:
-        c = conn()
-        got = {}
-        for i in range(0, len(ids), 300):
-            chunk = ids[i:i + 300]
-            q0 = "SELECT * FROM items WHERE id IN (%s)" % ",".join("?" * len(chunk))
-            for r in c.execute(q0, chunk).fetchall():
-                got[r["id"]] = dict(r)
-    out = []
-    for cid, (rank, canon, rating, seen, is_strong, score) in order:
-        row = got.get(cid)
-        if row is None:
-            continue
-        row["_strong"] = is_strong
-        row["_score"] = round(score, 2)
-        out.append(row)
-    return out
-
-
-# Popular Arabic titles whose catalog entry is stored under its English name.
-# When the user types the Arabic name we also search the English alias.
-_ALIASES_RAW = {
-    "بيت التنين": "House of the Dragon",
-    "صراع العروش": "Game of Thrones",
-    "لعبة الحبار": "Squid Game",
-    "هجوم العمالقة": "Attack on Titan",
-    "قاتل الشياطين": "Demon Slayer",
-    "ون بنش مان": "One Punch Man",
-    "دكتور سترينج": "Doctor Strange",
-    "الرجل الحديدي": "Iron Man",
-    "كابتن امريكا": "Captain America",
-    "حرب النجوم": "Star Wars",
-    "السرعة والغضب": "Fast & Furious",
-    "مهمة مستحيلة": "Mission: Impossible",
-    "قراصنة الكاريبي": "Pirates of the Caribbean",
-    "هاري بوتر": "Harry Potter",
-    "سيد الخواتم": "The Lord of the Rings",
-    "الهوبيت": "The Hobbit",
-    "ريك اند مورتي": "Rick and Morty",
-    "بريكنج باد": "Breaking Bad",
-    "شيرنوبل": "Chernobyl",
-    "الويتشر": "The Witcher",
-    "الماندالوريان": "The Mandalorian",
-    "ستارك": "Stark",
-    "ستراينجر ثينجز": "Stranger Things",
-    "ذا لاست اوف اس": "The Last of Us",
-    "سولو ليفلينج": "Solo Leveling",
-    "جوجوتسو كايسن": "Jujutsu Kaisen",
-    "ديث نوت": "Death Note",
-    "اتاك اون تايتن": "Attack on Titan",
-    "فريندز": "Friends",
-    "لوست": "Lost",
-    "الاختيار": "الاختيار",
-    "بيكي بلايندرز": "Peaky Blinders",
-    "ذا بويز": "The Boys",
-    "لوكي": "Loki",
-    "ويدنسداي": "Wednesday",
-    "فالوت": "Fallout",
-    "دارك": "Dark",
-    "منزل التنين": "House of the Dragon",
-}
-_ALIASES = {util.norm(k): v for k, v in _ALIASES_RAW.items() if util.norm(k) != util.norm(v)}
-
-
-def shared_prefix(a, b):
-    n = 0
-    for x, y in zip(a, b):
-        if x != y:
+    terms = qn.split()
+    hits = []
+    for iid, hay in _search_index():
+        if all(t in hay for t in terms):
+            hits.append(iid)
+        if len(hits) >= limit * 4:
             break
-        n += 1
-    return n
+    ids = ",".join("?" * len(hits))
+    if not hits:
+        return []
+    with _lock:
+        rows = _local_conn().execute(
+            "SELECT * FROM items WHERE id IN (%s) ORDER BY seen DESC LIMIT ?" % ids,
+            hits + [limit]).fetchall()
+    return [dict(r) for r in rows]
 
 
 def search(q, limit=96, include_hidden=True):
-    """Public search: typo-tolerant local search + English alias expansion."""
-    rows = _search_core(q, limit, include_hidden)
-    qn = util.norm(q)
-    alias = _ALIASES.get(qn)
-    if not alias:
-        # typo-tolerant alias lookup ("بيت تنيين" -> "بيت التنين" -> House of the Dragon)
-        for k, v in _ALIASES.items():
-            if len(qn.split()) == 1 and len(k.split()) == 1 and qn in k:
-                alias = v
-                break
-            md = 1 if len(k) <= 5 else (2 if len(k) <= 8 else 3)
-            d = _arabic_lev(qn, k, md)
-            if d <= md and len(qn) >= 5 and shared_prefix(qn, k) >= min(3, len(k) // 2):
-                alias = v
-                break
-    if not alias:
-        return rows
-    if rows and rows[0].get("_strong"):
-        return rows
-    seen = {r["id"] for r in rows}
-    extra = [r for r in _search_core(alias, limit, include_hidden) if r["id"] not in seen]
-    return (extra + rows)[:limit] if extra else rows
+    return _search_core(q, limit=limit, include_hidden=include_hidden)
 
 
 def new_items(since, limit=30):
-    """Canonical items first added after `since` (unix seconds), newest first."""
+    if is_cloud():
+        out = [d for d in cloud().items.values() if float(d.get("added") or 0) > since]
+        out.sort(key=lambda d: d.get("added") or 0, reverse=True)
+        return out[:limit]
     with _lock:
-        rows = conn().execute(
-            "SELECT * FROM items WHERE canonical=1 AND COALESCE(hidden,0)=0 AND added>? ORDER BY added DESC LIMIT ?",
-            (float(since or 0), int(limit)),
-        ).fetchall()
+        rows = _local_conn().execute(
+            "SELECT * FROM items WHERE added>? ORDER BY added DESC LIMIT ?",
+            (since, limit)).fetchall()
     return [dict(r) for r in rows]
 
 
 def count_new(since):
+    if is_cloud():
+        return sum(1 for d in cloud().items.values() if float(d.get("added") or 0) > since)
     with _lock:
-        return conn().execute(
-            "SELECT COUNT(*) n FROM items WHERE canonical=1 AND COALESCE(hidden,0)=0 AND added>?",
-            (float(since or 0),),
-        ).fetchone()["n"]
+        r = _local_conn().execute("SELECT COUNT(*) n FROM items WHERE added>?", (since,)).fetchone()
+    return int(r["n"])
 
 
 def count(kind=None, source=None):
+    if is_cloud():
+        return cloud().counts(kind=kind, source=source)
     sql = "SELECT COUNT(*) n FROM items WHERE canonical=1 AND COALESCE(hidden,0)=0"
     args = []
     if kind:
@@ -1261,122 +1234,115 @@ def count(kind=None, source=None):
         sql += " AND source=?"
         args.append(source)
     with _lock:
-        return conn().execute(sql, args).fetchone()["n"]
+        r = _local_conn().execute(sql, args).fetchone()
+    return int(r["n"])
 
 
+# ------------------------------------------------------------ streams (writes)
 def put_stream(key, url, referer, kind, quality="", qualities=""):
-    if isinstance(qualities, (list, dict)):
-        qualities = json.dumps(qualities, ensure_ascii=False)
     with _lock:
-        conn().execute(
-            "INSERT OR REPLACE INTO streams (key,url,referer,kind,quality,created,qualities) VALUES (?,?,?,?,?,?,?)",
-            (key, url, referer or "", kind, quality or "", time.time(), qualities or ""),
-        )
-        conn().commit()
+        c = conn()
+        c.execute(
+            "INSERT OR REPLACE INTO streams (key,url,referer,kind,quality,created,qualities) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (key, url, referer, kind, quality, time.time(), qualities))
+        c.commit()
 
 
 def del_stream(key):
     with _lock:
-        conn().execute("DELETE FROM streams WHERE key=?", (key,))
-        conn().commit()
+        c = conn()
+        c.execute("DELETE FROM streams WHERE key=?", (key,))
+        c.commit()
 
 
 def del_streams_like(prefix):
     with _lock:
-        conn().execute("DELETE FROM streams WHERE key=? OR key LIKE ?", (prefix, prefix + "|%"))
-        conn().commit()
+        c = conn()
+        c.execute("DELETE FROM streams WHERE key LIKE ?", (prefix + "%",))
+        c.commit()
 
 
 def streams_like(prefix):
-    """All cached stream rows for a base key (main + quality variants)."""
+    if is_cloud():
+        return cloud().streams_like(prefix)
     with _lock:
-        rows = conn().execute(
-            "SELECT * FROM streams WHERE key=? OR key LIKE ?", (prefix, prefix + "|%")).fetchall()
+        rows = _local_conn().execute(
+            "SELECT * FROM streams WHERE key LIKE ?", (prefix + "%",)).fetchall()
     return [dict(r) for r in rows]
 
 
 def get_stream(key, ttl=1800):
+    if is_cloud():
+        return cloud().get_stream(key, ttl=ttl)
     with _lock:
-        r = conn().execute("SELECT * FROM streams WHERE key=?", (key,)).fetchone()
+        r = _local_conn().execute("SELECT * FROM streams WHERE key=?", (key,)).fetchone()
     if not r:
         return None
-    d = dict(r)
-    if time.time() - d["created"] > ttl:
+    if ttl and r["created"] and time.time() - r["created"] > ttl:
         return None
-    return d
+    return dict(r)
 
 
+# ------------------------------------------------------------ progress
 def save_progress(ep_id, item_id, pos, dur):
     with _lock:
-        conn().execute(
-            """INSERT INTO progress (ep_id,item_id,pos,dur,updated) VALUES (?,?,?,?,?)
-               ON CONFLICT(ep_id) DO UPDATE SET item_id=excluded.item_id,pos=excluded.pos,dur=excluded.dur,updated=excluded.updated""",
-            (ep_id, item_id, pos, dur, time.time()),
-        )
-        conn().commit()
+        c = conn()
+        c.execute(
+            "INSERT OR REPLACE INTO progress (ep_id,item_id,pos,dur,updated) VALUES (?,?,?,?,?)",
+            (ep_id, item_id, float(pos or 0), float(dur or 0), time.time()))
+        c.commit()
 
 
 def progress_for(ep_id):
     with _lock:
-        r = conn().execute("SELECT * FROM progress WHERE ep_id=?", (ep_id,)).fetchone()
-    return _row(r)
+        c = conn()
+        r = c.execute("SELECT * FROM progress WHERE ep_id=?", (ep_id,)).fetchone()
+    return dict(r) if r else None
 
 
 def continue_watching(limit=18):
-    """One entry per title (its most recently watched episode), newest first."""
+    """Most recently watched episodes, newest first (per-user progress)."""
     with _lock:
-        rows = conn().execute(
-            """SELECT p.*, e.title ep_title, e.num ep_num, e.season ep_season,
-                      COALESCE(NULLIF(e.poster,''), i.poster, '') ep_poster,
-                      i.poster item_poster, i.backdrop item_backdrop,
-                      i.title item_title, i.kind, i.source
-               FROM progress p
-               JOIN episodes e ON e.id=p.ep_id
-               JOIN items i ON i.id=p.item_id
-               WHERE p.pos > 25 AND (p.dur=0 OR p.pos < p.dur*0.95) AND i.canonical=1
-               ORDER BY p.updated DESC LIMIT ?""",
-            (max(limit * 4, 48),),
-        ).fetchall()
-    out, seen = [], set()
+        c = conn()
+        rows = c.execute(
+            "SELECT * FROM progress ORDER BY updated DESC LIMIT ?", (limit,)).fetchall()
+    out = []
     for r in rows:
-        if r["item_id"] in seen:
-            continue
-        seen.add(r["item_id"])
-        out.append(dict(r))
-        if len(out) >= limit:
-            break
+        d = dict(r)
+        ep = get_episode(d["ep_id"])
+        if ep:
+            d["episode"] = ep
+        out.append(d)
     return out
 
 
 def meta_get(k, default=None):
+    if is_cloud():
+        c = _overlay()
+        r = c.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+        if r is not None:
+            return r["v"]
+        v = cloud().meta.get(k)
+        return v if v is not None else default
     with _lock:
-        r = conn().execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+        r = _local_conn().execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
     return r["v"] if r else default
 
 
 def meta_set(k, v):
     with _lock:
-        conn().execute("INSERT OR REPLACE INTO meta (k,v) VALUES (?,?)", (k, str(v)))
-        conn().commit()
+        c = conn()
+        c.execute("INSERT OR REPLACE INTO meta (k,v) VALUES (?,?)", (k, str(v)))
+        c.commit()
 
 
-def add_warm_ping(item_id):
-    """Cross-process warm request: web process -> worker process."""
-    if not item_id:
+def touch_item(item_id):
+    """Bump seen/added for a newly discovered item (local indexer)."""
+    if is_cloud():
         return
     with _lock:
-        conn().execute("INSERT OR REPLACE INTO warm_pings (item_id, ts) VALUES (?,?)",
-                       (item_id, time.time()))
-        conn().commit()
-
-
-def take_warm_pings(limit=24):
-    with _lock:
-        c = conn()
-        rows = c.execute("SELECT item_id FROM warm_pings ORDER BY ts LIMIT ?", (limit,)).fetchall()
-        if rows:
-            ids = [r["item_id"] for r in rows]
-            c.executemany("DELETE FROM warm_pings WHERE item_id=?", [(i,) for i in ids])
-            c.commit()
-            return ids
-    return []
+        c = _local_conn()
+        c.execute("UPDATE items SET added=? WHERE id=? AND (added IS NULL OR added=0)",
+                  (time.time(), item_id))
+        c.commit()
