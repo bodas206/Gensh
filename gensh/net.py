@@ -98,6 +98,17 @@ def get(url, referer=None, headers=None, timeout=(5, 10), retries=1, verify=True
             raise
         except Exception:
             pass
+        # follow domain rotations: if the provider moved, the resolver has
+        # already discovered the live host and we rebase this page request.
+        try:
+            from . import sources
+            new_url = sources.rebase(url, src)
+            if new_url and new_url != url:
+                url = new_url
+                if referer:
+                    referer = sources.rebase(referer, src)
+        except Exception:
+            pass
     h = {}
     if referer:
         h["Referer"] = referer
