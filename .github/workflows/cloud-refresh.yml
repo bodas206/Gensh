@@ -1,0 +1,107 @@
+name: Cloud catalogue refresh
+
+# Keeps the cloud API fresh with zero local PC:
+#   1. probes every provider (follows domain changes, updates breaker state)
+#   2. runs a bounded indexer refresh so new releases land in the local DB
+#   3. re-exports the split shards and pushes them to bodas206/gensh-data
+#      (served to the Vercel function through jsDelivr)
+# The catalogue DB is cached between runs so incremental crawling stays fast.
+
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore catalogue DB cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/gensh.db
+            data/gensh.db-wal
+            data/gensh.db-shm
+          key: gensh-db-v1-${{ github.run_id }}
+          restore-keys: |
+            gensh-db-v1-
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install --quiet requests beautifulsoup4
+
+      - name: Probe providers (domain tracking)
+        run: |
+          python - <<'PY'
+          import sys
+          sys.path.insert(0, ".")
+          from gensh import db, health
+          db.init()
+          out = health.probe_all(force=True)
+          print(out)
+          PY
+
+      - name: Bounded indexer refresh
+        run: |
+          python - <<'PY'
+          import sys, os, time
+          sys.path.insert(0, ".")
+          from gensh import db
+          db.init()
+          from gensh.indexer import indexer
+          indexer.refresh_now()
+          # bounded window: give the fresh-rate crawling time to land new items
+          time.sleep(180)
+          print("indexer window done")
+          PY
+
+      - name: Export shards + push to gensh-data
+        env:
+          GH_TOKEN: ${{ secrets.DATA_PUSH_TOKEN }}
+        run: |
+          python tools/export_shards.py --push
+
+      - name: Publish provider health to Edge Config
+        if: always()
+        env:
+          EDGE_CONFIG_ID: ecfg_b4cmg0fjypl0ckv0zjgbsaxx2iuz
+          EDGE_TOKEN: ${{ secrets.EDGE_CONFIG_WRITE_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, sys, time, urllib.request
+          sys.path.insert(0, ".")
+          from gensh import db, health
+          db.init()
+          token = os.environ.get("EDGE_TOKEN", "").strip()
+          ecid = os.environ.get("EDGE_CONFIG_ID", "").strip()
+          if not token or not ecid:
+              print("no edge config write token; skipping")
+              sys.exit(0)
+          items = [{"operation": "upsert", "key": "sources",
+                    "value": health.all_info()},
+                   {"operation": "upsert", "key": "updated", "value": time.time()}]
+          body = json.dumps({"items": items}).encode()
+          url = "https://api.vercel.com/v1/edge-config/%s/items?teamId=team_C7rJNUsRBhfVOmn48H21T5CA" % ecid
+          req = urllib.request.Request(url, data=body, method="PATCH",
+              headers={"Authorization": "Bearer " + token,
+                       "Content-Type": "application/json"})
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  print("edge config:", r.status)
+          except Exception as e:
+              print("edge config write failed:", str(e)[:160])
+          PY
