@@ -1,4 +1,4 @@
-name: Deploy
+name: Deploy web + release APK
 
 on:
   push:
@@ -18,56 +18,62 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Sync source to the Vercel project
+      - name: Publish web/ to Vercel (rewrites follow vercel.json)
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
         run: |
-          set -e
           python3 - <<'PY'
-          import json, os, time, urllib.request, urllib.error
+          import base64, json, os, time, urllib.request, urllib.error
           tok = os.environ["VERCEL_TOKEN"]
           base = "https://api.vercel.com"
           def call(url, method="GET", body=None):
-              h = {"Authorization": "Bearer " + tok, "Content-Type": "application/json"}
+              h = {"Authorization": "Bearer " + tok, "User-Agent": "gensh-ci/1.0",
+                   "Accept": "application/json", "Content-Type": "application/json"}
               data = json.dumps(body).encode() if body is not None else None
               req = urllib.request.Request(base + url, data=data, headers=h, method=method)
               try:
-                  with urllib.request.urlopen(req, timeout=60) as r:
+                  with urllib.request.urlopen(req, timeout=120) as r:
                       return r.status, json.loads(r.read().decode() or "{}")
               except urllib.error.HTTPError as e:
-                  return e.code, e.read().decode()[:300]
-          st, proj = call("/v9/projects/gensh")
-          print("project:", st, proj.get("name") if isinstance(proj, dict) else proj)
-          repo = os.environ["GITHUB_REPOSITORY"]
-          st, r = call("/v9/projects/gensh/link", "POST", {"type": "github", "repo": repo, "productionBranch": "main"})
-          print("link:", st, str(r)[:200])
-          st, files = call("/v9/projects/gensh/domains")
-          names = [d["name"] for d in files.get("domains", [])] if isinstance(files, dict) else []
-          print("domains:", names)
-          PY
+                  return e.code, e.read().decode()[:400]
 
-      - name: Wait for the production deployment
-        env:
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-        run: |
-          python3 - <<'PY'
-          import json, os, time, urllib.request
-          tok = os.environ["VERCEL_TOKEN"]
-          for i in range(40):
-              time.sleep(6)
-              req = urllib.request.Request("https://api.vercel.com/v6/deployments?projectId=gensh&limit=1&target=production&state=READY",
-                                           headers={"Authorization": "Bearer " + tok})
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  d = json.loads(r.read().decode())
-              deps = d.get("deployments") or []
-              if deps:
-                  print("ready:", deps[0].get("uid"), deps[0].get("url"), deps[0].get("meta", {}).get("githubCommitSha", "")[:8])
+          root = os.getcwd()
+          web = os.path.join(root, "web")
+          files = []
+          for dp, dn, fn in os.walk(web):
+              for f in fn:
+                  if f.endswith(".map"):
+                      continue
+                  p = os.path.join(dp, f)
+                  rel = os.path.relpath(p, web).replace(os.sep, "/")
+                  raw = open(p, "rb").read()
+                  files.append({"file": rel, "data": base64.b64encode(raw).decode(), "encoding": "base64"})
+          cfg = json.load(open(os.path.join(root, "vercel.json"), encoding="utf-8"))
+          files.append({"file": "vercel.json",
+                        "data": base64.b64encode(json.dumps(cfg, ensure_ascii=False).encode()).decode(),
+                        "encoding": "base64"})
+          print("files:", len(files))
+          body = {"name": "gensh", "files": files, "target": "production",
+                  "projectSettings": {"framework": None, "buildCommand": None, "installCommand": None,
+                                      "outputDirectory": None, "devCommand": None}}
+          st, dep = call("/v13/deployments?forceNew=1", "POST", body)
+          if st not in (200, 201):
+              raise SystemExit("deploy failed: %s %s" % (st, dep))
+          did = dep["id"]
+          print("deployment:", did, dep.get("url"))
+          for i in range(80):
+              st, d = call("/v13/deployments/" + did)
+              if d.get("readyState") == "READY":
+                  print("ready:", d.get("url"), "alias:", d.get("alias"))
                   break
+              if d.get("readyState") in ("ERROR", "CANCELED"):
+                  raise SystemExit("deployment " + d["readyState"])
+              time.sleep(3)
           else:
-              raise SystemExit("no READY deployment within 4 min")
+              raise SystemExit("deployment not ready in 4 min")
           PY
 
-      - name: Publish the APK as a GitHub release (stable download link)
+      - name: Publish the APK as a stable GitHub release asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -75,7 +81,7 @@ jobs:
           VER=$(python3 -c "import json;print(json.load(open('web/version.json'))['versionName'])")
           TAG="v${VER}"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" "web/gensh.apk" -t "Gensh ${VER}" -n "APK ${VER} — التحميل المباشر من الرابط الثابت" || true
+            gh release create "$TAG" "web/gensh.apk" -t "Gensh ${VER}" -n "APK ${VER}" || true
           fi
-          gh release upload "$TAG" "web/gensh.apk" --clobber || true
-          echo "release: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/gensh.apk"
+          gh release upload "$TAG" "web/gensh.apk" --clobber
+          echo "APK: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/gensh.apk"
