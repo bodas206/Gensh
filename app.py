@@ -20,7 +20,12 @@ from gensh.sources import get as get_source
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ROOT, "web")
 IMG_DIR = os.path.join(db.DATA, "img")
-os.makedirs(IMG_DIR, exist_ok=True)
+try:
+    os.makedirs(IMG_DIR, exist_ok=True)
+except OSError:
+    import tempfile
+    IMG_DIR = os.path.join(tempfile.gettempdir(), "gensh-img")
+    os.makedirs(IMG_DIR, exist_ok=True)
 
 app = Flask(__name__, static_folder=WEB, static_url_path="")
 app.config["JSON_AS_ASCII"] = False
@@ -471,8 +476,8 @@ def api_play():
     ep_id = request.args.get("ep") or ""
     item_id = request.args.get("item") or ""
     if ep_id and not item_id:
-        row = db.conn().execute("SELECT item_id FROM episodes WHERE id=?", (ep_id,)).fetchone()
-        item_id = row["item_id"] if row else ""
+        ep_row = db.get_episode(ep_id)
+        item_id = ep_row.get("item_id") if ep_row else ""
     if not item_id:
         abort(400)
     canon = db.canonical_of(item_id)
