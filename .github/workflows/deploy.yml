@@ -1,4 +1,4 @@
-name: Deploy web + release APK
+name: Deploy Gensh (cloud function + web)
 
 on:
   push:
@@ -18,59 +18,72 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Publish web/ to Vercel (rewrites follow vercel.json)
+      - name: Publish Gensh (Flask API + web/) to Vercel
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
         run: |
           python3 - <<'PY'
           import base64, json, os, time, urllib.request, urllib.error
+
           tok = os.environ["VERCEL_TOKEN"]
+          team = "team_C7rJNUsRBhfVOmn48H21T5CA"
           base = "https://api.vercel.com"
+
           def call(url, method="GET", body=None):
               h = {"Authorization": "Bearer " + tok, "User-Agent": "gensh-ci/1.0",
                    "Accept": "application/json", "Content-Type": "application/json"}
               data = json.dumps(body).encode() if body is not None else None
               req = urllib.request.Request(base + url, data=data, headers=h, method=method)
               try:
-                  with urllib.request.urlopen(req, timeout=120) as r:
+                  with urllib.request.urlopen(req, timeout=180) as r:
                       return r.status, json.loads(r.read().decode() or "{}")
               except urllib.error.HTTPError as e:
-                  return e.code, e.read().decode()[:400]
+                  return e.code, e.read().decode()[:500]
 
           root = os.getcwd()
-          web = os.path.join(root, "web")
           files = []
-          for dp, dn, fn in os.walk(web):
-              for f in fn:
-                  if f.endswith(".map"):
-                      continue
-                  p = os.path.join(dp, f)
-                  rel = os.path.relpath(p, web).replace(os.sep, "/")
-                  raw = open(p, "rb").read()
-                  files.append({"file": rel, "data": base64.b64encode(raw).decode(), "encoding": "base64"})
-          cfg = json.load(open(os.path.join(root, "vercel.json"), encoding="utf-8"))
-          files.append({"file": "vercel.json",
-                        "data": base64.b64encode(json.dumps(cfg, ensure_ascii=False).encode()).decode(),
-                        "encoding": "base64"})
-          print("files:", len(files))
-          body = {"name": "gensh", "files": files, "target": "production",
-                  "projectSettings": {"framework": None, "buildCommand": None, "installCommand": None,
-                                      "outputDirectory": None, "devCommand": None}}
-          st, dep = call("/v13/deployments?forceNew=1", "POST", body)
+
+          def add(rel, raw):
+              files.append({"file": rel.replace(os.sep, "/"),
+                            "data": base64.b64encode(raw).decode("ascii"),
+                            "encoding": "base64"})
+
+          for rel in ("index.py", "app.py", "pyproject.toml", "vercel.json"):
+              p = os.path.join(root, rel)
+              if os.path.exists(p):
+                  add(rel, open(p, "rb").read())
+          for d in ("gensh", "web"):
+              for dp, dn, fn in os.walk(os.path.join(root, d)):
+                  dn[:] = [x for x in dn if x != "__pycache__" and not x.startswith(".")]
+                  for f in fn:
+                      if f.endswith(".map") or f.endswith(".pyc") or f == "gensh.apk":
+                          continue
+                      p = os.path.join(dp, f)
+                      add(os.path.relpath(p, root), open(p, "rb").read())
+
+          total = sum(len(f["data"]) for f in files)
+          print("files:", len(files), "inline KB:", total // 1024)
+          if total > 9 * 1024 * 1024:
+              raise SystemExit("deploy payload too large: %d KB" % (total // 1024))
+
+          payload = {"name": "gensh", "files": files, "target": "production",
+                     "projectSettings": {"framework": "flask"}}
+          st, dep = call("/v13/deployments?forceNew=1&teamId=" + team, "POST", payload)
           if st not in (200, 201):
               raise SystemExit("deploy failed: %s %s" % (st, dep))
           did = dep["id"]
           print("deployment:", did, dep.get("url"))
-          for i in range(80):
-              st, d = call("/v13/deployments/" + did)
-              if d.get("readyState") == "READY":
+          for _ in range(120):
+              st, d = call("/v13/deployments/" + did + "?teamId=" + team)
+              rs = d.get("readyState")
+              if rs == "READY":
                   print("ready:", d.get("url"), "alias:", d.get("alias"))
                   break
-              if d.get("readyState") in ("ERROR", "CANCELED"):
-                  raise SystemExit("deployment " + d["readyState"])
-              time.sleep(3)
+              if rs in ("ERROR", "CANCELED"):
+                  raise SystemExit("deployment " + rs)
+              time.sleep(4)
           else:
-              raise SystemExit("deployment not ready in 4 min")
+              raise SystemExit("deployment not ready in 8 min")
           PY
 
       - name: Publish the APK as a stable GitHub release asset
