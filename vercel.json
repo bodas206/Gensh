@@ -4,15 +4,15 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://respectively-cocktail-potentially-dating.trycloudflare.com/api/:path*"
+      "destination": "https://apache-writer-colours-attitudes.trycloudflare.com/api/:path*"
     },
     {
       "source": "/stream",
-      "destination": "https://respectively-cocktail-potentially-dating.trycloudflare.com/stream"
+      "destination": "https://apache-writer-colours-attitudes.trycloudflare.com/stream"
     },
     {
       "source": "/img",
-      "destination": "https://respectively-cocktail-potentially-dating.trycloudflare.com/img"
+      "destination": "https://apache-writer-colours-attitudes.trycloudflare.com/img"
     }
   ],
   "headers": [
