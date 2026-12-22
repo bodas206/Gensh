@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urljoin, quote
+from urllib.parse import urljoin, quote, urlparse
 
 from flask import Flask, Response, abort, jsonify, request, send_file, send_from_directory, stream_with_context
 
@@ -47,7 +47,10 @@ def img_url(u, referer=""):
     if u.startswith("/"):
         return u
     u = util.hd_img(u)
-    return "/img?u=%s%s" % (quote(u, safe=""), ("&r=" + quote(referer, safe="")) if referer else "")
+    # /img?u=... is identical everywhere: no per-request referer in the URL, so
+    # the CDN can cache one copy per poster instead of one per page. The proxy
+    # sends the right Referer for the host on its own (see app.img_proxy).
+    return "/img?u=%s" % quote(u, safe="")
 
 
 def stream_url(u, referer=""):
@@ -105,7 +108,15 @@ def index():
 @app.after_request
 def no_cache(resp):
     if request.path.startswith("/api/"):
-        resp.headers["Cache-Control"] = "no-store"
+        # browsable catalog data is safe to share through the CDN: the edge
+        # cache keys on the full query string, so every filter/page is exact
+        p = request.path
+        if p in ("/api/home", "/api/browse", "/api/categories", "/api/search"):
+            resp.headers["Cache-Control"] = "public, s-maxage=60, stale-while-revalidate=300"
+        elif p.startswith("/api/item/"):
+            resp.headers["Cache-Control"] = "public, s-maxage=600, stale-while-revalidate=3600"
+        else:
+            resp.headers["Cache-Control"] = "no-store"
     return resp
 
 
@@ -482,24 +493,36 @@ def api_play():
         ep = eps[0]
     force = request.args.get("refresh") == "1"
     q = request.args.get("q") or ""
-    try:
-        return jsonify(play_payload(ep, it, force=force, q=q))
-    except Exception as e:  # noqa: BLE001
-        err = e
-        app.logger.warning("play failed %s: %s", ep["id"], e)
-    # 1) transient source hiccup or an expired signed token: one forced re-resolve
-    if not force:
+    from gensh import health
+    src_up = health.usable(ep["source"])
+    if src_up:
         try:
-            return jsonify(play_payload(ep, it, force=True, q=q))
+            return jsonify(play_payload(ep, it, force=force, q=q))
         except Exception as e:  # noqa: BLE001
             err = e
-            app.logger.warning("play re-resolve failed %s: %s", ep["id"], e)
-    # 2) last-known cached stream even if its cache TTL expired
-    try:
-        if db.streams_like(ep["id"]):
-            return jsonify(play_payload(ep, it, force=False, q=q, stale=True))
-    except Exception:  # noqa: BLE001
-        pass
+            app.logger.warning("play failed %s: %s", ep["id"], e)
+        # 1) transient source hiccup or an expired signed token: one forced re-resolve
+        if not force:
+            try:
+                return jsonify(play_payload(ep, it, force=True, q=q))
+            except Exception as e:  # noqa: BLE001
+                err = e
+                app.logger.warning("play re-resolve failed %s: %s", ep["id"], e)
+        # 2) last-known cached stream even if its cache TTL expired
+        try:
+            if db.streams_like(ep["id"]):
+                return jsonify(play_payload(ep, it, force=False, q=q, stale=True))
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        # breaker open: skip straight to the mirror (still try the stale cache
+        # first, it costs nothing and often still plays)
+        err = RuntimeError("source %s is down" % ep["source"])
+        try:
+            if db.streams_like(ep["id"]):
+                return jsonify(play_payload(ep, it, force=False, q=q, stale=True))
+        except Exception:  # noqa: BLE001
+            pass
     # 3) same title (+ episode) on another platform: never dead-end when a mirror exists
     try:
         alt_it, alt_ep = catalog.alt_episode(it, ep)
@@ -762,6 +785,20 @@ def img_proxy():
     ref = request.args.get("r") or ""
     if not u.startswith("http"):
         abort(400)
+    if not ref:
+        # default per-host Referer so hotlink-protected poster hosts answer
+        try:
+            host = (urlparse(u).hostname or "").lower()
+        except Exception:  # noqa: BLE001
+            host = ""
+        if host.endswith(".dl365s.com") or "akwam" in host:
+            ref = "https://akwam.ss/"
+        elif "laroza" in host:
+            ref = "https://laroza1.forum/"
+        elif "myseed" in host:
+            ref = "https://myseed.sbs/"
+        elif "dramacafe" in host:
+            ref = "https://ddramacafe-tv.skin/"
     h = hashlib.sha1(u.encode()).hexdigest()
     path = os.path.join(IMG_DIR, h)
     if os.path.exists(path):
@@ -795,6 +832,12 @@ def api_alive():
 @app.get("/api/health")
 def health():
     return jsonify({"ok": True, "t": time.time()})
+
+
+@app.get("/api/health/sources")
+def health_sources():
+    from gensh import health as hmod
+    return jsonify(hmod.all_info())
 
 
 # ------------------------------------------------------------------- worker
