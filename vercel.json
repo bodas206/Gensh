@@ -1,20 +1,5 @@
 {
-  "framework": null,
-  "outputDirectory": "web",
-  "rewrites": [
-    {
-      "source": "/api/:path*",
-      "destination": "https://apache-writer-colours-attitudes.trycloudflare.com/api/:path*"
-    },
-    {
-      "source": "/stream",
-      "destination": "https://apache-writer-colours-attitudes.trycloudflare.com/stream"
-    },
-    {
-      "source": "/img",
-      "destination": "https://apache-writer-colours-attitudes.trycloudflare.com/img"
-    }
-  ],
+  "framework": "flask",
   "headers": [
     {
       "source": "/sw.js",
