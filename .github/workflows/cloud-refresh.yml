@@ -1,11 +1,12 @@
 name: Cloud catalogue refresh
 
 # Keeps the cloud API fresh with zero local PC:
-#   1. probes every provider (follows domain changes, updates breaker state)
-#   2. runs a bounded indexer refresh so new releases land in the local DB
-#   3. re-exports the split shards and pushes them to bodas206/gensh-data
-#      (served to the Vercel function through jsDelivr)
-# The catalogue DB is cached between runs so incremental crawling stays fast.
+#   1. hydrates data/gensh.db from the published gensh-data shards (so the run
+#      starts from the full 52k-item / 372k-episode catalogue, never empty)
+#   2. probes every provider (follows domain changes, updates breaker state)
+#   3. runs a bounded indexer refresh so new releases land in the DB
+#   4. re-exports the split shards and pushes them to bodas206/gensh-data,
+#      served to the Vercel function through jsDelivr
 
 on:
   schedule:
@@ -26,23 +27,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Restore catalogue DB cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            data/gensh.db
-            data/gensh.db-wal
-            data/gensh.db-shm
-          key: gensh-db-v1-${{ github.run_id }}
-          restore-keys: |
-            gensh-db-v1-
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install dependencies
         run: pip install --quiet requests beautifulsoup4
+
+      - name: Hydrate DB from live shards
+        run: python tools/hydrate.py
 
       - name: Probe providers (domain tracking)
         run: |
@@ -58,22 +51,20 @@ jobs:
       - name: Bounded indexer refresh
         run: |
           python - <<'PY'
-          import sys, os, time
+          import sys, time
           sys.path.insert(0, ".")
           from gensh import db
           db.init()
           from gensh.indexer import indexer
           indexer.refresh_now()
-          # bounded window: give the fresh-rate crawling time to land new items
-          time.sleep(180)
+          time.sleep(150)
           print("indexer window done")
           PY
 
       - name: Export shards + push to gensh-data
         env:
           GH_TOKEN: ${{ secrets.DATA_PUSH_TOKEN }}
-        run: |
-          python tools/export_shards.py --push
+        run: python tools/export_shards.py --push
 
       - name: Publish provider health to Edge Config
         if: always()
@@ -91,14 +82,12 @@ jobs:
           if not token or not ecid:
               print("no edge config write token; skipping")
               sys.exit(0)
-          items = [{"operation": "upsert", "key": "sources",
-                    "value": health.all_info()},
+          items = [{"operation": "upsert", "key": "sources", "value": health.all_info()},
                    {"operation": "upsert", "key": "updated", "value": time.time()}]
           body = json.dumps({"items": items}).encode()
           url = "https://api.vercel.com/v1/edge-config/%s/items?teamId=team_C7rJNUsRBhfVOmn48H21T5CA" % ecid
           req = urllib.request.Request(url, data=body, method="PATCH",
-              headers={"Authorization": "Bearer " + token,
-                       "Content-Type": "application/json"})
+              headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
           try:
               with urllib.request.urlopen(req, timeout=30) as r:
                   print("edge config:", r.status)
