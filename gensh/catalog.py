@@ -9,7 +9,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import db, net, prefix, util
+from . import db, health, net, prefix, util
 from .sources import get as get_source
 
 DETAIL_TTL = 6 * 3600
@@ -122,9 +122,25 @@ def _mark_page(item_id, ok):
 def _fetch_page(it):
     """GET a detail page with the headers the item's source expects."""
     src = get_source(it["source"])
-    return net.text(it["url"], referer=getattr(src, "REFERER", None),
+    t0 = time.time()
+    try:
+        r = net.get(it["url"], referer=getattr(src, "REFERER", None),
                     headers=getattr(src, "FETCH_HEADERS", None),
                     timeout=(4, 11), retries=1)
+    except Exception as e:  # noqa: BLE001
+        health.record(it["source"], False, int((time.time() - t0) * 1000), str(e)[:160])
+        raise
+    code = r.status_code
+    if code in (403, 429) or code >= 500:
+        health.record(it["source"], False, int((time.time() - t0) * 1000), "http %s" % code)
+        raise RuntimeError("source http %s" % code)
+    if code >= 400:
+        # 404 etc: one item moved, the site itself is fine
+        raise RuntimeError("item http %s" % code)
+    health.record(it["source"], True, int((time.time() - t0) * 1000))
+    if not r.encoding or r.encoding.lower() == "iso-8859-1":
+        r.encoding = "utf-8"
+    return r.text
 
 
 def _scrape_member(canon, member, now):
@@ -419,7 +435,13 @@ def resolve_stream(ep, force=False, q=None, allow_stale=False):
             if m and m.get("url"):
                 target = m["url"]
                 tab_pick = True
-        res = src.resolve(target)
+        _t0 = time.time()
+        try:
+            res = src.resolve(target)
+        except Exception as _e:  # noqa: BLE001
+            health.record(ep["source"], False, int((time.time() - _t0) * 1000), str(_e)[:160])
+            raise
+        health.record(ep["source"], True, int((time.time() - _t0) * 1000))
         ref = res.get("referer", "")
         kind = res["kind"]
         variants = res.get("qualities") or []
@@ -518,30 +540,45 @@ def alt_episode(item, ep):
     if not base:
         return None, None
     kind = item["kind"]
+    c = db.conn()
+    rows = []
     try:
-        rows = db.conn().execute(
+        # indexed lookup first (fast, exact), then a loose pass for titles whose
+        # base_title was stored in slightly different shapes
+        rows = [dict(r) for r in c.execute(
             "SELECT * FROM items WHERE canonical=1 AND COALESCE(hidden,0)=0 AND kind=? AND source<>? "
-            "ORDER BY ep_count DESC, seen DESC LIMIT 400", (kind, item["source"])).fetchall()
+            "AND base_title=? ORDER BY ep_count DESC, seen DESC LIMIT 40",
+            (kind, item["source"], base)).fetchall()]
+        if not rows:
+            rows = [dict(r) for r in c.execute(
+                "SELECT * FROM items WHERE canonical=1 AND COALESCE(hidden,0)=0 AND kind=? AND source<>? "
+                "ORDER BY ep_count DESC, seen DESC LIMIT 400", (kind, item["source"])).fetchall()]
     except Exception:
         return None, None
-    cands = [dict(r) for r in rows
+    cands = [r for r in rows
              if _same_title(base, r["base_title"] or util.base_title(r["title"] or ""))]
     if not cands:
         return None, None
-    # prefer titles whose year agrees, then the richest page
+    # prefer healthy mirrors, then titles whose year agrees, then the richest page
     iyear = str(item.get("year") or "")
-    cands.sort(key=lambda r: (0 if (iyear and str(r.get("year") or "") == iyear) else 1,
+    cands.sort(key=lambda r: (0 if health.usable(r["source"]) else 1,
+                              0 if (iyear and str(r.get("year") or "") == iyear) else 1,
                               -(r.get("ep_count") or 0)))
     want_season = int(ep.get("season") or 1)
     want_num = int(ep.get("num") or 0)
-    deadline = time.time() + 9.0
-    for cand in cands[:6]:
+    deadline = time.time() + 12.0
+    tried = 0
+    for cand in cands[:8]:
         if time.time() > deadline:
             break
         try:
             cid = cand["id"]
             eps = db.episodes(cid)
             if not eps:
+                # a title whose source is down would only burn the budget
+                if not health.usable(cand["source"]):
+                    continue
+                tried += 1
                 _it, eps = ensure_detail(cid)
             if not eps:
                 continue
