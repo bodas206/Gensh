@@ -134,22 +134,34 @@ class Warmer:
             self._release(item_id, ok)
 
     def _warm(self, item_id):
+        from . import health
         if item_id.startswith("e:"):
             ep = db.get_episode(item_id[2:])
-            if not ep:
+            if not ep or not health.usable(ep["source"]):
                 return False
             catalog.resolve_stream(ep)
             return True
+        it = db.get_item(item_id)
+        # breaker open: the feeder also drops these, this is a second guard
+        if it and not health.usable(it["source"]):
+            return False
         it, eps = catalog.ensure_detail(item_id)
         if not it:
             return False
         if not eps:
             return False
+        if not health.usable(it["source"]):
+            return False
         catalog.resolve_stream(eps[0])
         return True
 
     def _backfill_ids(self, limit=10):
-        """Series that were catalogued but whose detail page was never scraped."""
+        """Series that were catalogued but whose detail page was never scraped.
+
+        Sources whose breaker is open are skipped entirely, so a dead host
+        costs zero requests from the warmer until it recovers.
+        """
+        from . import health
         out = []
         try:
             rows = db.conn().execute(
@@ -160,6 +172,8 @@ class Warmer:
             return out
         for r in rows:
             i = r["id"]
+            if not health.usable(r["source"]):
+                continue
             try:
                 if db.meta_get("detail:" + i) or db.meta_get("detail_fail:" + i) \
                         or db.meta_get("page_sync:" + i):
@@ -175,6 +189,7 @@ class Warmer:
     def _feeder(self):
         while True:
             try:
+                from . import health
                 ids = catalog.home_ids()
                 try:
                     ids = ids + catalog.browse_ids()
@@ -182,6 +197,23 @@ class Warmer:
                     pass
                 try:
                     ids = ids + self._backfill_ids(10)
+                except Exception:  # noqa: BLE001
+                    pass
+                # drop anything whose source breaker is open: a dead site
+                # should never eat warmer slots
+                try:
+                    up = {s for s in health.SOURCES if health.usable(s)}
+                    keep = []
+                    for i in ids:
+                        it = db.get_item(i)
+                        if it and it.get("source") in up:
+                            keep.append(i)
+                            continue
+                        if i.startswith("e:"):
+                            ep = db.get_episode(i[2:])
+                            if ep and ep.get("source") in up:
+                                keep.append(i)
+                    ids = keep
                 except Exception:  # noqa: BLE001
                     pass
                 self.enqueue(ids, front=False, skip_recent=True)
