@@ -1,0 +1,47 @@
+{
+  "framework": null,
+  "outputDirectory": "web",
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://environments-desirable-authorization-nevada.trycloudflare.com/api/:path*"
+    },
+    {
+      "source": "/stream",
+      "destination": "https://environments-desirable-authorization-nevada.trycloudflare.com/stream"
+    },
+    {
+      "source": "/img",
+      "destination": "https://environments-desirable-authorization-nevada.trycloudflare.com/img"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/sw.js",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, no-store, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/version.json",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, no-store, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/manifest.webmanifest",
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "application/manifest+json"
+        }
+      ]
+    }
+  ]
+}

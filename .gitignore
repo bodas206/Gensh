@@ -1,0 +1,12 @@
+data/
+_scratch/
+runs/
+shots_e2e/
+__pycache__/
+*.pyc
+*.log
+bin/
+android/build/
+android/.gradle/
+.env
+.venv/

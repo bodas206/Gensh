@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#081a11">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Gensh">
+<title>Gensh</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/img/logo.svg">
+<link rel="apple-touch-icon" href="/img/icon-180.png">
+<link rel="preload" href="/fonts/alexandria-arabic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alexandria-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/css/app.css?v=15">
+</head>
+<body>
+
+<canvas id="bg3d" aria-hidden="true"></canvas>
+<div class="bg-vignette" aria-hidden="true"></div>
+
+<div id="boot" class="boot">
+  <div class="boot-inner">
+    <div class="g-logo spin3d"><svg viewBox="0 0 512 512" aria-hidden="true"><path d="M355 146 A 148 148 0 1 0 397 302" fill="none" stroke="currentColor" stroke-width="58"/><rect x="250" y="226" width="168" height="58" fill="currentColor"/></svg></div>
+    <div class="boot-title">Gensh</div>
+    <div class="boot-sub">بنجهّز مكتبتك…</div>
+    <div class="boot-bar"><i></i></div>
+  </div>
+</div>
+
+<header class="topbar" id="topbar">
+  <a class="brand" href="#/" aria-label="Gensh">
+    <span class="brand-mark"><svg viewBox="0 0 512 512" aria-hidden="true"><path d="M355 146 A 148 148 0 1 0 397 302" fill="none" stroke="currentColor" stroke-width="58"/><rect x="250" y="226" width="168" height="58" fill="currentColor"/></svg></span>
+    <span class="brand-name">Gensh</span>
+  </a>
+  <nav class="nav" id="nav" aria-label="التنقل">
+    <a href="#/" data-nav="home" class="nav-link active" aria-label="الرئيسية" title="الرئيسية">
+      <svg viewBox="0 0 24 24" class="ic"><path d="M12 3l9 8h-3v9h-5v-6h-2v6H6v-9H3z"/></svg>
+    </a>
+    <a href="#/series" data-nav="series" class="nav-link" aria-label="مسلسلات" title="مسلسلات">
+      <svg viewBox="0 0 24 24" class="ic"><path d="M3 6h18v12H3zm2 2v8h14V8zm4 1.6l5 2.4-5 2.4z"/></svg>
+    </a>
+    <a href="#/movies" data-nav="movies" class="nav-link" aria-label="أفلام" title="أفلام">
+      <svg viewBox="0 0 24 24" class="ic"><path d="M3 5h18v14H3zm2 2v10h14V7zm2 1h2v2H7zm0 3h2v2H7zm0 3h2v2H7zm8-6h2v2h-2zm0 3h2v2h-2zm0 3h2v2h-2zM10 8l4.5 3.5L10 15z"/></svg>
+    </a>
+    <a href="#/continue" data-nav="continue" class="nav-link" aria-label="أكمل مشاهدة" title="أكمل مشاهدة">
+      <svg viewBox="0 0 24 24" class="ic"><path d="M12 3a9 9 0 100 18 9 9 0 000-18zm1 4v5l4 2.2-1 1.7-5-2.7V7z"/></svg>
+    </a>
+  </nav>
+  <div class="top-actions">
+    <div class="search" id="search-box">
+      <i class="search-glow" aria-hidden="true"></i>
+      <svg viewBox="0 0 24 24" class="ic"><path d="M10.5 3a7.5 7.5 0 015.9 12.1l4.3 4.3-1.4 1.4-4.3-4.3A7.5 7.5 0 1110.5 3zm0 2a5.5 5.5 0 100 11 5.5 5.5 0 000-11z"/></svg>
+      <input id="search-input" type="search" placeholder="" aria-label="بحث" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+      <button id="search-clear" class="search-clear" aria-label="مسح" title="مسح">×</button>
+    </div>
+    <button id="notif-btn" class="icon-btn notif-btn" title="الإشعارات" aria-label="الإشعارات">
+      <svg viewBox="0 0 24 24" class="ic"><path d="M12 22a2.2 2.2 0 002.2-2.2h-4.4A2.2 2.2 0 0012 22zm6-6v-5a6 6 0 10-12 0v5l-2 2v1h16v-1z"/></svg>
+      <b id="notif-badge" class="notif-badge hidden">0</b>
+    </button>
+    <button id="refresh-btn" class="icon-btn" title="تحديث المكتبة" aria-label="تحديث المكتبة">
+      <svg viewBox="0 0 24 24" class="ic"><path d="M12 5V2L7 6l5 4V7a5 5 0 11-5 5H5a7 7 0 107-7z"/></svg>
+    </button>
+  </div>
+</header>
+
+<div id="notif-panel" class="notif-panel hidden" role="dialog" aria-label="الإشعارات">
+  <div class="notif-head">
+    <b>أحدث الإضافات</b>
+    <button class="chip" id="notif-read">تم</button>
+  </div>
+  <div class="notif-list" id="notif-list"></div>
+</div>
+
+<main id="view" class="view"></main>
+
+<section id="watch" class="watch hidden" aria-hidden="true">
+  <div class="watch-bg" id="watch-bg"></div>
+  <div class="watch-head">
+    <button class="icon-btn back" id="watch-back" title="رجوع" aria-label="رجوع">
+      <svg viewBox="0 0 24 24" class="ic"><path d="M9.3 5.3L2.6 12l6.7 6.7 1.4-1.4L5.4 12l5.3-5.3z"/></svg>
+    </button>
+    <div class="watch-title">
+      <h2 id="watch-name">—</h2>
+      <p id="watch-sub"></p>
+    </div>
+    <div class="watch-tools">
+      <div class="q-wrap" id="q-wrap">
+        <button class="chip q-btn hidden" id="watch-quality" title="الجودة" aria-haspopup="true">
+          <svg viewBox="0 0 24 24" class="ic" style="width:15px;height:15px"><path d="M3 5h18v14H3zm2 2v10h14V7zm5 1.5l4.5 3.5-4.5 3.5z"/></svg>
+          <span>الجودة</span><b id="watch-quality-label">تلقائي</b>
+        </button>
+        <div class="q-menu" id="quality-menu" role="menu"></div>
+      </div>
+      <button class="chip" id="watch-prev">السابق</button>
+      <button class="chip" id="watch-next">التالي</button>
+      <button class="chip" id="watch-eps">الحلقات</button>
+      <button class="icon-btn" id="watch-pip" title="تشغيل مصغر" aria-label="تشغيل مصغر">
+        <svg viewBox="0 0 24 24" class="ic"><path d="M3 5h18v14H3zm2 2v10h14V7zm7 4h6v4h-6z"/></svg>
+      </button>
+      <button class="icon-btn" id="watch-fs" title="تكبير الشاشة" aria-label="تكبير الشاشة">
+        <svg viewBox="0 0 24 24" class="ic"><path d="M4 9V4h5v2H6v3zm16 0h-2V6h-3V4h5zM4 15h2v3h3v2H4zm14 3v-3h2v5h-5v-2z"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="watch-body">
+    <div class="player-wrap">
+      <div id="player" class="player"></div>
+      <div class="lock-overlay" id="lock-overlay" aria-hidden="true">
+        <button class="lock-unlock" id="lock-unlock" aria-label="فتح القفل">
+          <svg viewBox="0 0 24 24" class="ic"><path d="M12 2a5 5 0 015 5h-2a3 3 0 00-6 0v3h9v12H6V10h1V7a5 5 0 015-5zm-4 10v8h8v-8z"/></svg>
+          <span>اضغط لفتح القفل</span>
+        </button>
+      </div>
+      <div class="player-loading" id="player-loading">
+        <div class="pulse-sk" aria-hidden="true"><i></i><i></i><i></i></div>
+        <span id="player-loading-text">جاري تجهيز المشاهدة…</span>
+      </div>
+      <div class="player-buffer" id="player-buffer"><i></i><span>بيحمّل…</span></div>
+      <div class="player-error hidden" id="player-error">
+        <p>مقدرناش نشغّل الحلقة دي.</p>
+        <button class="btn primary" id="player-retry">جرّب تاني</button>
+      </div>
+    </div>
+
+    <aside class="ep-rail" id="ep-rail">
+      <div class="ep-rail-head">
+        <span>الحلقات</span>
+        <div class="seasons" id="ep-seasons"></div>
+      </div>
+      <div class="ep-list" id="ep-list"></div>
+    </aside>
+  </div>
+</section>
+
+<div id="update-gate" class="update-gate hidden" role="alertdialog" aria-modal="true" aria-label="تحديث جديد" dir="rtl">
+  <div class="gate-card">
+    <div class="gate-logo"><svg viewBox="0 0 512 512" aria-hidden="true"><path d="M355 146 A 148 148 0 1 0 397 302" fill="none" stroke="currentColor" stroke-width="58"/><rect x="250" y="226" width="168" height="58" fill="currentColor"/></svg></div>
+    <h2 class="gate-title">تحديث جديد لـ Gensh</h2>
+    <span class="gate-ver" id="gate-ver">الإصدار الجديد</span>
+    <p class="gate-notes" id="gate-notes">نزّل الإصدار الجديد عشان تكمّل بشكل أحسن.</p>
+    <button type="button" id="gate-go" class="gate-btn">
+      <svg viewBox="0 0 24 24" class="ic" style="width:20px;height:20px"><path d="M12 3v11l4-4 1.4 1.4L12 17.8l-5.4-5.4L8 11l4 4V3zM5 19h14v2H5z"/></svg>
+      <span>تحميل وتثبيت التحديث</span>
+    </button>
+    <div class="gate-progress" id="gate-progress" hidden><i></i></div>
+    <div class="gate-state" id="gate-state"></div>
+  </div>
+</div>
+
+<div id="update-bar" class="update-bar hidden" role="status" dir="rtl">
+  <span class="update-ic" aria-hidden="true">↑</span>
+  <span class="update-txt" id="update-txt">تحديث جديد متاح</span>
+  <button type="button" id="update-go" class="update-go">تحميل</button>
+  <button type="button" id="update-x" class="update-x" aria-label="إغلاق" title="إغلاق">×</button>
+</div>
+<div id="toast" class="toast"></div>
+<div id="ctx-menu" class="ctx-menu hidden" role="menu" aria-label="خيارات">
+  <button type="button" class="ctx-item" data-ctx="tab" role="menuitem">
+    <svg viewBox="0 0 24 24" class="ic"><path d="M14 3h7v7h-2V6.4l-7.3 7.3-1.4-1.4L17.6 5H14zM5 5h6v2H7v10h10v-4h2v6H5z"/></svg>
+    <span>فتح في تبويب جديد</span>
+  </button>
+  <button type="button" class="ctx-item" data-ctx="copy" role="menuitem">
+    <svg viewBox="0 0 24 24" class="ic"><path d="M9 9h11v11H9zm2 2v7h7v-7zM4 4h11v2H6v9H4z"/></svg>
+    <span>نسخ الرابط</span>
+  </button>
+</div>
+
+<script src="/vendor/three.min.js"></script>
+<script src="/vendor/hls.min.js"></script>
+<script src="/vendor/artplayer.js"></script>
+<script src="/js/bg3d.js?v=15"></script>
+<script src="/js/api.js?v=15"></script>
+<script src="/js/player.js?v=15"></script>
+<script src="/js/app.js?v=15"></script>
+</body>
+</html>
