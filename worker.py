@@ -27,6 +27,29 @@ def _heartbeat():
         time.sleep(2.0)
 
 
+def _breaker_loop():
+    """Every worker tick: tune the source breakers.
+
+    If a breaker has been open for longer than its window, ``tune()`` re-arms
+    it to 'half-open' and a single probe decides whether the site is back. A
+    source that stays down costs one lightweight request per window (capped
+    at 10 minutes), never a torrent of failures, and comes back on its own.
+    """
+    from gensh import health
+    time.sleep(8)
+    while True:
+        try:
+            health.tune()
+            # if any source is open/half, probe it (one tiny GET each)
+            for src in health.SOURCES:
+                h = health.info(src)
+                if h["state"] in ("open", "half") and h["retry_in"] <= 0:
+                    health.tune(src, force_probe=True)
+        except Exception:
+            pass
+        time.sleep(30)
+
+
 def _refresh_watcher(indexer, last):
     while True:
         try:
@@ -97,6 +120,7 @@ def main():
         last_req = 0.0
 
     threading.Thread(target=_heartbeat, name="heartbeat", daemon=True).start()
+    threading.Thread(target=_breaker_loop, name="breaker", daemon=True).start()
     warmer.start()
     indexer.start()
     threading.Thread(target=_refresh_watcher, args=(indexer, last_req), name="refresh-watch", daemon=True).start()
