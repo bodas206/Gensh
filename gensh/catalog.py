@@ -540,21 +540,33 @@ def alt_episode(item, ep):
     if not base:
         return None, None
     kind = item["kind"]
-    c = db.conn()
-    rows = []
-    try:
-        # indexed lookup first (fast, exact), then a loose pass for titles whose
-        # base_title was stored in slightly different shapes
-        rows = [dict(r) for r in c.execute(
-            "SELECT * FROM items WHERE canonical=1 AND COALESCE(hidden,0)=0 AND kind=? AND source<>? "
-            "AND base_title=? ORDER BY ep_count DESC, seen DESC LIMIT 40",
-            (kind, item["source"], base)).fetchall()]
+    if db.is_cloud():
+        cc = db.cloud()
+        rows = [dict(d) for d in cc.items.values()
+                if d.get("canonical", 1) == 1 and not d.get("hidden")
+                and d.get("kind") == kind and d.get("source") != item["source"]
+                and (d.get("base_title") == base)]
         if not rows:
+            rows = [dict(d) for d in cc.items.values()
+                    if d.get("canonical", 1) == 1 and not d.get("hidden")
+                    and d.get("kind") == kind and d.get("source") != item["source"]][:400]
+        rows.sort(key=lambda r: -(r.get("ep_count") or 0))
+    else:
+        c = db.conn()
+        rows = []
+        try:
+            # indexed lookup first (fast, exact), then a loose pass for titles whose
+            # base_title was stored in slightly different shapes
             rows = [dict(r) for r in c.execute(
                 "SELECT * FROM items WHERE canonical=1 AND COALESCE(hidden,0)=0 AND kind=? AND source<>? "
-                "ORDER BY ep_count DESC, seen DESC LIMIT 400", (kind, item["source"])).fetchall()]
-    except Exception:
-        return None, None
+                "AND base_title=? ORDER BY ep_count DESC, seen DESC LIMIT 40",
+                (kind, item["source"], base)).fetchall()]
+            if not rows:
+                rows = [dict(r) for r in c.execute(
+                    "SELECT * FROM items WHERE canonical=1 AND COALESCE(hidden,0)=0 AND kind=? AND source<>? "
+                    "ORDER BY ep_count DESC, seen DESC LIMIT 400", (kind, item["source"])).fetchall()]
+        except Exception:
+            return None, None
     cands = [r for r in rows
              if _same_title(base, r["base_title"] or util.base_title(r["title"] or ""))]
     if not cands:
@@ -677,11 +689,11 @@ def _row_items(cat, sort, limit, source=None):
     if cat == "__ramadan__":
         # current season only (رمضان 2026); all years live under the Series filters
         if source:
-            rows, _total = db.browse(ramadan=True, year=RAMADAN_YEAR, source=source,
+            rows, _total = db.browse(ramadan=True, ramadan_year=RAMADAN_YEAR, source=source,
                                      sort="new", limit=limit)
             return rows
         # mixed row: newest from every platform, round-robin so all 4 show up
-        seqs = [db.browse(ramadan=True, year=RAMADAN_YEAR, source=s, sort="new",
+        seqs = [db.browse(ramadan=True, ramadan_year=RAMADAN_YEAR, source=s, sort="new",
                           limit=limit)[0] for s in ("ddr", "laroza", "akwam", "myseed")]
         return _interleave(seqs, limit)
     if cat == "__series_new__":
