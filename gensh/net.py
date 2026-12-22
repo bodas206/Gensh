@@ -1,4 +1,5 @@
 """HTTP layer: pooled sessions, retries, tolerant TLS."""
+import random
 import threading
 import time
 import urllib3
@@ -50,8 +51,53 @@ def shared():
     return _shared
 
 
+def _src_of(url):
+    try:
+        host = (url or "").split("/")[2].lower()
+    except Exception:
+        return ""
+    for s in ("ddr", "akwam", "laroza", "myseed"):
+        if s in host:
+            return s
+    if "dramacafe" in host:
+        return "ddr"
+    if "dl365s" in host:
+        return "akwam"
+    if "okhd" in host or "vidspeed" in host:
+        return "laroza"
+    return ""
+
+
+_MEDIA_EXT = (".m3u8", ".mp4", ".ts", ".m4s", ".mpd", ".key", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".woff2", ".css", ".js")
+
+
+def _is_media(url):
+    """True for CDN/asset/stream URLs — breaker must never gate media."""
+    u = (url or "").lower()
+    return any(u.split("?")[0].endswith(e) for e in _MEDIA_EXT)
+
+
 def get(url, referer=None, headers=None, timeout=(5, 10), retries=1, verify=True, stream=False):
-    """GET with retry + TLS fallback. Returns a Response or raises the last error."""
+    """GET with retry + TLS fallback. Returns a Response or raises the last error.
+
+    Retries only on errors that can actually heal by retrying (5xx, timeouts,
+    resets, TLS). A 403/404 is returned immediately: retrying a blocked host
+    just burns bandwidth and makes the failure look like a bigger outage.
+    """
+    # breaker short-circuit: a source whose breaker is open costs zero
+    # requests here, so callers just see the failure and move on to a mirror.
+    # Skipped for media hosts (CDNs/streams): a blocked page host must not
+    # block its CDN, and streaming traffic is handled by the playback layer.
+    src = _src_of(url)
+    if src and not _is_media(url):
+        try:
+            from . import health
+            if not health.usable(src):
+                raise RuntimeError("source %s is down (breaker open)" % src)
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
     h = {}
     if referer:
         h["Referer"] = referer
@@ -63,15 +109,22 @@ def get(url, referer=None, headers=None, timeout=(5, 10), retries=1, verify=True
             r = session().get(url, headers=h, timeout=timeout, verify=verify, stream=stream)
             if r.status_code >= 500:
                 last = requests.HTTPError("server %s" % r.status_code, response=r)
-                time.sleep(0.35 * (attempt + 1))
-                continue
+                if attempt < retries:
+                    time.sleep(0.35 * (attempt + 1) * (1.0 + 0.4 * random.random()))
+                    continue
+                return r
             return r
         except requests.exceptions.SSLError as e:
             last = e
             verify = False
+            if attempt < retries:
+                time.sleep(0.3 * (attempt + 1))
+                continue
         except Exception as e:  # noqa: BLE001 - network layer is intentionally tolerant
             last = e
-            time.sleep(0.3 * (attempt + 1))
+            if attempt < retries:
+                time.sleep(0.3 * (attempt + 1) * (1.0 + 0.4 * random.random()))
+                continue
     if last:
         raise last
     raise RuntimeError("request failed")
