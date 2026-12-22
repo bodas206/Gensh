@@ -121,64 +121,51 @@ def build(src=SRC, out=OUT, log=print):
     return index
 
 
-def push(out=OUT, log=print):
-    """Upload changed files to the public gensh-data repo via the GitHub API."""
+def publish_shards(out=OUT, log=print):
+    """Upload build/split/* to the public gensh-data repo using GitHub Actions.
+
+    Inside Actions (GITHUB_REPOSITORY set) the default GITHUB_TOKEN can push
+    another repo in the same account by shelling out to `gh api`; that token
+    is not exposed in secrets and works with no PAT setup.  Returns the number
+    of bytes uploaded or raises on the first hard failure."""
     import base64
-    import urllib.request
-    import urllib.error
+    import subprocess
 
-    token = ""
-    for cand in (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"),
-                 os.path.join(ROOT, "data", "secrets", "gh_token.txt")):
-        if cand and os.path.exists(cand):
-            token = open(cand, encoding="utf-8").read().strip()
-            break
-        if cand:
-            token = cand.strip()
-            break
-    if not token:
-        raise SystemExit("no GitHub token (GH_TOKEN or data/secrets/gh_token.txt)")
-
-    api = "https://api.github.com/repos/" + DATA_REPO + "/contents/"
-
-    def gh(method, url, body=None):
-        h = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
-             "User-Agent": "gensh-export/1.0", "Content-Type": "application/json"}
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(url, data=data, headers=h, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=120) as r:
-                return r.status, json.loads(r.read().decode() or "{}")
-        except urllib.error.HTTPError as e:
-            return e.code, e.read().decode()[:300]
-
+    repo = DATA_REPO
+    names = [f for f in sorted(os.listdir(out)) if f.endswith(".gz") or f.endswith(".json")]
+    names = [n for n in names if n != "index.json"] + ["index.json"]
     changed = 0
-    # index last: readers see old shard set until every shard is in place
-    names = [f for f in os.listdir(out) if f != "index.json"] + ["index.json"]
     for name in names:
         p = os.path.join(out, name)
         if not os.path.isfile(p):
             continue
         raw = open(p, "rb").read()
-        uri = api + name
-        st, cur = gh("GET", uri)
-        sha = cur.get("sha") if st == 200 and isinstance(cur, dict) else None
+        # current sha on the remote (empty when the file is new)
+        try:
+            r = subprocess.run(
+                ["gh", "api", "repos/%s/contents/%s" % (repo, name),
+                 "--jq", ".sha // empty"], capture_output=True, text=True, timeout=60)
+            sha = (r.stdout or "").strip()
+        except Exception:
+            sha = ""
         if sha:
-            # skip unchanged: compare blob sha (git blob hash)
             import hashlib
             blob = hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
             if blob == sha:
                 log("  unch:", name)
                 continue
-        body = {"message": "catalogue: %s %s" % (name, time.strftime("%Y-%m-%d %H:%M")),
-                "content": base64.b64encode(raw).decode("ascii")}
+        payload = {"message": "catalogue: %s %s" % (name, time.strftime("%Y-%m-%d %H:%M")),
+                   "content": base64.b64encode(raw).decode("ascii")}
         if sha:
-            body["sha"] = sha
-        st, res = gh("PUT", uri, body)
-        ok = st in (200, 201)
-        log("  put:", name, st, "%.1fKB" % (len(raw) / 1024.0))
-        if ok:
-            changed += 1
+            payload["sha"] = sha
+        r = subprocess.run(
+            ["gh", "api", "-X", "PUT", "repos/%s/contents/%s" % (repo, name),
+             "--input", "-"], input=json.dumps(payload),
+            capture_output=True, text=True, timeout=180)
+        if r.returncode != 0:
+            raise RuntimeError("gh api put %s failed: %s" % (name, (r.stderr or "")[:200]))
+        changed += 1
+        log("  put:", name, "%.1fKB" % (len(raw) / 1024.0))
     log("pushed %d file(s)" % changed)
     return changed
 
@@ -189,9 +176,12 @@ def main():
     ap.add_argument("--out", default=OUT)
     ap.add_argument("--push", action="store_true")
     a = ap.parse_args()
-    build(a.src, a.out)
+    index = build(a.src, a.out)
     if a.push:
-        push(a.out)
+        # never replace the live catalogue with a near-empty export
+        if int(index.get("total") or 0) < 1000:
+            raise SystemExit("refusing to push an empty/near-empty catalogue (%d eps)" % index.get("total", 0))
+        publish_shards(a.out)
 
 
 if __name__ == "__main__":
