@@ -162,6 +162,13 @@ def info(src):
     if out["state"] == "closed" and out["ms"] > DEGRADED_MS:
         out["state"] = "degraded"
     out["usable"] = out["state"] in ("closed", "degraded")
+    try:
+        from . import sources as _sources
+        b = _sources.current_base(src)
+        if b:
+            out["base"] = b
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 
@@ -207,7 +214,7 @@ def order(preferred=None, exclude=()):
 def probe(src, timeout=6):
     """One tiny GET against a source home page. Returns (ok, ms, err)."""
     from . import net
-    from .sources import get as get_source
+    from .sources import get as get_source, resolve as resolve_base
     t0 = time.time()
     try:
         src_mod = get_source(src)
@@ -215,7 +222,10 @@ def probe(src, timeout=6):
             # nothing to fetch: MySeed is fully pre-indexed in SQLite
             record(src, True, 0)
             return True, 0, ""
-        url = getattr(src_mod, "BASE", "")
+        # domain tracking: resolve() probes the current base and every known
+        # alternate, adopts redirects, and persists the live host so the whole
+        # app follows a provider that rotated its domain.
+        url = resolve_base(src, force=True, timeout=timeout) or getattr(src_mod, "BASE", "")
         if not url:
             return True, 0, ""
         # the lightest page each site has (search or the home page itself)
