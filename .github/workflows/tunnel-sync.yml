@@ -39,7 +39,9 @@ jobs:
               cands.append(open("data/backend.txt", encoding="utf-8").read().strip().rstrip("/"))
           except Exception:
               pass
-          for url in ("https://environments-desirable-authorization-nevada.trycloudflare.com",
+          for url in ("https://apache-writer-colours-attitudes.trycloudflare.com",
+                      "https://respectively-cocktail-potentially-dating.trycloudflare.com",
+                      "https://environments-desirable-authorization-nevada.trycloudflare.com",
                       "https://encountered-surrounded-dip-archived.trycloudflare.com"):
               if url not in cands:
                   cands.append(url)
