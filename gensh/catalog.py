@@ -75,6 +75,14 @@ SOURCE_ROWS = {
         ("أفلام تركية", "myseed:turkish-movies"),
     ],
     "akwam": [],
+    "shofha": [
+        ("مسلسلات عربية", "shofha:arabic-series"), ("مسلسلات مصرية", "shofha:egyptian-series"),
+        ("مسلسلات خليجية", "shofha:khaliji-series"), ("مسلسلات تركية", "shofha:turkish-series"),
+        ("مسلسلات أجنبية", "shofha:english-series"), ("مسلسلات آسيوية", "shofha:asian-series"),
+        ("مسلسلات كورية", "shofha:korean-series"), ("مسلسلات مدبلجة", "shofha:dubbed-series"),
+        ("أنمي", "shofha:anime-series"), ("رمضان", "shofha:ramadan-series"),
+        ("أفلام عربي", "shofha:arabic-movies"), ("أفلام أجنبي", "shofha:english-movies"),
+    ],
 }
 
 _detail_locks = {}
