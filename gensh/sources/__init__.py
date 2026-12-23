@@ -28,9 +28,9 @@ import threading
 import time
 from urllib.parse import urlparse, urljoin
 
-from . import akwam, ddr, laroza, myseed
+from . import akwam, ddr, laroza, myseed, shofha
 
-SOURCES = {"ddr": ddr, "akwam": akwam, "laroza": laroza, "myseed": myseed}
+SOURCES = {"ddr": ddr, "akwam": akwam, "laroza": laroza, "myseed": myseed, "shofha": shofha}
 
 # Extra hostnames known to mirror the big four.  They are only *candidates*:
 # the resolver always probes before adopting one, and the primary ``BASE``
@@ -44,6 +44,7 @@ ALTERNATES = {
                "https://laroza.site/", "https://larozatv.com/"),
     "myseed": ("https://myseed.sbs/", "https://myseed.live/", "https://myseed.tv/",
                "https://myseed.shop/"),
+    "shofha": ("https://w.shofha.tv/", "https://shofha.tv/", "https://www.shofha.tv/"),
 }
 
 _lock = threading.Lock()
