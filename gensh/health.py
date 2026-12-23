@@ -22,7 +22,7 @@ import time
 
 from . import db
 
-SOURCES = ("ddr", "akwam", "laroza", "myseed")
+SOURCES = ("ddr", "akwam", "laroza", "myseed", "shofha")
 
 FAILS_TO_OPEN = 3          # consecutive failures before the breaker opens
 OKS_TO_CLOSE = 1           # a half-open probe success closes it
@@ -32,7 +32,7 @@ DEGRADED_MS = 6000         # slower than this = "degraded" (still usable)
 
 # A source is "critical" when the catalog cannot live without it; a non-critical
 # outage only dims rows instead of stalling the whole refresh.
-CRITICAL = {"ddr", "akwam", "laroza", "myseed"}
+CRITICAL = {"ddr", "akwam", "laroza", "myseed", "shofha"}
 
 _cache = {}
 _cache_lock = threading.Lock()
