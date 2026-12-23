@@ -242,7 +242,7 @@ def _series_of(url):
 # ------------------------------------------------------------------ listings
 def _cards(html):
     """Raw video cards from a category/search listing (dedup by vid)."""
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html, "html.parser")
     out, seen = [], set()
     for wrap in soup.select(".pm-video-thumb"):
         a = wrap.find("a", href=re.compile(r"video\.php\?vid="))
@@ -314,7 +314,7 @@ def parse_listing(html, kind="movie", cat=None):
 def parse_series_links(html, cat=None):
     """Series pages linked from a listing / series index (moslslat4.php cards or
     category footers). Titles are cleaned but filled in properly on detail."""
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html, "html.parser")
     out, seen = [], set()
     for a in soup.find_all("a", href=True):
         href = a["href"]
@@ -485,7 +485,7 @@ def _parse_series_episodes(soup, item):
 
 
 def parse_detail(html, item):
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html, "html.parser")
     patch, eps = {}, []
     url = item.get("url") or ""
     is_series = item.get("kind") == "series" or "view-serie" in url
