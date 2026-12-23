@@ -12,6 +12,14 @@ from ..util import (base_title, clean, ep_number, is_series_stub, norm, season_o
 BASE = "https://ddramacafe-tv.skin/"
 _OLD_HOST = re.compile(r"^https?://[a-z0-9.-]*dramacafe-tv\.net(?=/|$)", re.I)
 
+# Cloudflare in front of this host rejects a browser-like ``Accept:
+# text/html,...`` header combo with a flat 403 (915-byte page), while a plain
+# ``User-Agent`` (or ``Accept: */*``) sails through.  Keep the default headers
+# from net.get()/the session and override with what actually passes.
+FETCH_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/131.0.0.0 Safari/537.36"}
+
 
 def canon_url(u):
     """Old mirror hosts (w1/w3/cc.dramacafe-tv.net) are dead: pin to BASE."""
@@ -70,7 +78,7 @@ def listing_urls(cat, pages):
 def search(q):
     """Live ddr search -> listing items."""
     from urllib.parse import quote
-    html = net.text(BASE + "search.php?keywords=" + quote(q), timeout=(4, 10), retries=1)
+    html = net.text(BASE + "search.php?keywords=" + quote(q), timeout=(4, 10), retries=1, headers=FETCH_HEADERS)
     return parse_listing(html, cat="search")
 
 
@@ -275,7 +283,7 @@ def ramadan_series(slug, year, fetch_budget=80):
     """
     from concurrent.futures import ThreadPoolExecutor
     import json as _json
-    page = net.text(cat_url(slug, 1), referer=BASE, timeout=(5, 12), retries=1)
+    page = net.text(cat_url(slug, 1), referer=BASE, timeout=(5, 12), retries=1, headers=FETCH_HEADERS)
     soup = BeautifulSoup(page, "html.parser")
     cards, seen_vid = [], set()
     for wrap in soup.select(".pm-video-thumb"):
@@ -299,7 +307,7 @@ def ramadan_series(slug, year, fetch_budget=80):
     def probe(vt):
         vid, title = vt
         try:
-            w = net.text(BASE + "watch.php?vid=" + vid, referer=BASE, timeout=(4, 9), retries=1)
+            w = net.text(BASE + "watch.php?vid=" + vid, referer=BASE, timeout=(4, 9), retries=1, headers=FETCH_HEADERS)
         except Exception:  # noqa: BLE001
             return vid, title, None
         m = re.search(r'href=["\']([^"\']*view-serie\.php\?[^"\']+)["\']', w)
@@ -376,12 +384,12 @@ def resolve(watch_url):
     html = None
     if m:
         try:
-            html = net.text(BASE + "embed.php?vid=" + m.group(1), referer=BASE,
+            html = net.text(BASE + "embed.php?vid=" + m.group(1), referer=BASE, headers=FETCH_HEADERS,
                             timeout=(4, 9), retries=1)
         except Exception:
             html = None
     if html is None:
-        html = net.text(watch_url, referer=BASE, timeout=(4, 9), retries=1)
+        html = net.text(watch_url, referer=BASE, timeout=(4, 9), retries=1, headers=FETCH_HEADERS)
     srcs = []
     m = _IFRAME.search(html)
     if m:
@@ -395,7 +403,7 @@ def resolve(watch_url):
             break
         nxt = srcs.pop(0)
         try:
-            page = net.text(nxt, referer=referer, timeout=(4, 9), retries=1)
+            page = net.text(nxt, referer=referer, timeout=(4, 9), retries=1, headers=FETCH_HEADERS)
         except Exception:
             continue
         referer = nxt
