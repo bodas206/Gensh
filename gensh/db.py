@@ -762,28 +762,162 @@ def _migrate(c):
 
 
 # ------------------------------------------------------------ upserts (local)
-def upsert_items(items, touch=False):
-    """Insert/update items.  Cloud mode: no-op (catalogue is read-only)."""
+def upsert_items(items, cat=None, touch=True, mark_new=None):
+    """Insert/update many catalog rows in one transaction (fast bulk crawl path).
+
+    mark_new: only fresh-listing crawls (default: = touch) stamp `added` so
+    notifications fire for real new releases, never for backfill/live search.
+    Cloud mode: no-op (catalogue is read-only).
+    """
     if is_cloud():
         return 0
+    items = [it for it in (items or []) if it.get("id") and not _is_junk_item(it)]
+    if not items:
+        return 0
+    now = time.time()
+    added_val = now if (touch if mark_new is None else bool(mark_new)) else 0.0
+    rows = []
+    fams = set()
+    stem_map = {}
+    existing = {}
+    try:
+        ids = [it["id"] for it in items if it.get("kind") == "series" and it.get("id")]
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            q0 = ("SELECT id,family,season,canonical,base_title FROM items WHERE id IN (%s)"
+                  % ",".join("?" * len(chunk)))
+            for er in _local_conn().execute(q0, chunk).fetchall():
+                existing[er["id"]] = dict(er)
+    except Exception:  # noqa: BLE001
+        pass
+    if any(it.get("kind") == "series" for it in items):
+        srcs = sorted({it["source"] for it in items if it.get("kind") == "series"})
+
+        def _stem_put(src, nm, fam):
+            if not nm or not fam:
+                return
+            k = (src, nm)
+            prev = stem_map.get(k, "")
+            if prev == "":
+                stem_map[k] = fam
+            elif prev != fam:
+                stem_map[k] = None  # ambiguous stem: never fold
+
+        try:
+            q = ("SELECT source, base_title, family FROM items WHERE kind='series' "
+                 "AND family<>'' AND source IN (%s)" % ",".join("?" * len(srcs)))
+            for sr in _local_conn().execute(q, srcs).fetchall():
+                _stem_put(sr["source"], util.norm(sr["base_title"] or ""), sr["family"])
+        except Exception:  # noqa: BLE001
+            pass
+        for it in items:
+            if it.get("kind") == "series" and not it.get("family") and not util.numeric_season(it.get("title") or ""):
+                nm = util.norm(it.get("base_title") or util.base_title(it.get("title") or ""))
+                _stem_put(it["source"], nm, util.family_key(it["source"], it.get("title") or "", "series"))
+    for it in items:
+        raw_extra = it.get("extra")
+        if isinstance(raw_extra, str):
+            try:
+                extra = json.loads(raw_extra) if raw_extra else {}
+            except Exception:  # noqa: BLE001
+                extra = {}
+        else:
+            extra = dict(raw_extra or {})
+        if it.get("ep_num"):
+            extra["ep_num"] = int(it["ep_num"])
+        seen_val = now if touch else float(it.get("seen") or 0)
+        kind = it["kind"]
+        title = it["title"]
+        base = it.get("base_title") or util.base_title(title)
+        fam = (it.get("family") or "") if kind == "series" else ""
+        if not fam and kind == "series":
+            fam = util.family_key(it["source"], title, kind)
+        season_val = int(it.get("season") or (util.season_of(title) if kind == "series" else 0))
+        ex = existing.get(it["id"]) if kind == "series" else None
+        if ex and ex.get("family"):
+            fam = ex["family"]
+            if not ex.get("canonical"):
+                base = ex.get("base_title") or base
+                season_val = int(ex.get("season") or season_val or 1)
+        else:
+            if kind == "series" and fam:
+                ns = util.numeric_season(title)
+                if ns:
+                    sstem, snum = ns
+                    sfam = stem_map.get((it["source"], util.norm(util.base_title(sstem))))
+                    if sfam and sfam != fam:
+                        fam = sfam
+                        season_val = snum
+                        base = util.base_title(sstem)
+        if fam:
+            fams.add(fam)
+        if kind == "series":
+            if it.get("ep_hint") is not None:
+                ep_hint = int(it.get("ep_hint") or 0)
+            else:
+                ep_hint = int(it.get("ep_count") or 0)
+        else:
+            ep_hint = 0
+        rows.append((
+            it["id"], it["source"], kind, title, base,
+            season_val,
+            it.get("poster") or "", it.get("backdrop") or "",
+            it.get("year") or "", float(it.get("rating") or 0), it.get("quality") or "",
+            ep_hint if kind == "series" else 0,
+            it.get("genres") or "", it.get("plot") or "", it["url"],
+            json.dumps(extra, ensure_ascii=False), added_val, seen_val, fam, ep_hint,
+        ))
+    if not rows:
+        return 0
+    sql = """INSERT INTO items (id,source,kind,title,base_title,season,poster,backdrop,year,
+                                  rating,quality,ep_count,genres,plot,url,extra,added,seen,
+                                  family,ep_hint)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET
+                 title=excluded.title, base_title=excluded.base_title, season=excluded.season,
+                 poster=COALESCE(NULLIF(excluded.poster,''),items.poster),
+                 backdrop=COALESCE(NULLIF(excluded.backdrop,''),items.backdrop),
+                 year=COALESCE(NULLIF(excluded.year,''),items.year),
+                 rating=MAX(items.rating, excluded.rating),
+                 quality=COALESCE(NULLIF(excluded.quality,''),items.quality),
+                 ep_count=CASE WHEN excluded.kind='series' THEN MAX(items.ep_count, excluded.ep_count)
+                               ELSE 0 END,
+                 ep_hint=CASE WHEN excluded.kind='series' THEN excluded.ep_hint ELSE 0 END,
+                 family=CASE WHEN excluded.kind='series' THEN
+                           CASE WHEN items.family<>'' THEN items.family ELSE excluded.family END
+                         ELSE '' END,
+                 genres=COALESCE(NULLIF(excluded.genres,''),items.genres),
+                 plot=COALESCE(NULLIF(excluded.plot,''),items.plot),
+                 extra=COALESCE(NULLIF(excluded.extra,''),items.extra),
+                 seen=excluded.seen"""
     with _lock:
         c = _local_conn()
-        n = 0
+        c.executemany(sql, rows)
+        cat_rows = []
         for it in items:
-            cols = [k for k in ITEM_COLS if k in it]
-            if not cols:
-                continue
-            vals = [it[k] for k in cols]
-            sets = ", ".join("%s=excluded.%s" % (k, k) for k in cols if k != "id")
-            c.execute(
-                "INSERT INTO items (%s) VALUES (%s) ON CONFLICT(id) DO UPDATE SET %s" % (
-                    ",".join(cols), ",".join("?" * len(cols)), sets), vals)
-            n += 1
-            if it.get("family"):
-                _reconcile_family(c, it["family"])
+            for x in (it.get("cats") or ()):
+                if x:
+                    cat_rows.append((it["id"], x))
+        if cat:
+            cat_rows.extend((r[0], cat) for r in rows)
+        if cat_rows:
+            c.executemany(
+                "INSERT OR IGNORE INTO cats (item_id,cat) VALUES (?,?)",
+                cat_rows,
+            )
+        junk_ids = [it["id"] for it in items if _is_junk_item(it)]
+        if junk_ids:
+            c.executemany("UPDATE items SET hidden=1 WHERE id=?", [(i,) for i in junk_ids])
+        if any(cr[1] in JUNK_CATS for cr in cat_rows):
+            c.execute("UPDATE items SET hidden=1 WHERE id IN (SELECT item_id FROM cats WHERE cat IN (?,?))",
+                      JUNK_CATS)
+        for fam in fams:
+            _reconcile_family(c, fam)
         c.commit()
         _sidx["dirty"] = True
-        return n
+    return len(rows)
+
+
 def get_item(item_id):
     if is_cloud():
         return cloud().get_item(item_id)
