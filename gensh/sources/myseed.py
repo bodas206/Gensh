@@ -444,7 +444,7 @@ def parse_series_page(html, url, slugmap, posts):
     """
     if not html or len(html) < 1000:
         return None
-    s = BeautifulSoup(html, "lxml")
+    s = BeautifulSoup(html, "html.parser")
     h1n = s.find("h1")
     h1 = clean(h1n.get_text(" ", strip=True)) if h1n else ""
     if not h1:
