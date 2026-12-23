@@ -16,8 +16,8 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import db, health, myseed_sync, net, prefix
-from .sources import akwam, ddr, laroza, myseed
+from . import db, health, myseed_sync, net, prefix, util
+from .sources import akwam, ddr, laroza, myseed, shofha
 from .warmer import warmer
 
 # job kind -> source, so every fetch is credited to the right breaker
@@ -27,6 +27,7 @@ JOB_SOURCE = {
     "ddr_ramadan": "ddr",
     "laroza_list": "laroza",
     "myseed_fresh": "myseed",
+    "shofha_list": "shofha",
 }
 
 EXTRA_DDR_CATS = (
@@ -303,9 +304,87 @@ class Indexer:
         elif kind == "myseed_fresh":
             res = myseed_sync.fresh_sync(log=self._mylog)
             return None, None
+        elif kind == "shofha_list":
+            slug = job.get("slug") or "arabic-series"
+            spage = int(job.get("page") or 1)
+            cat = job.get("cat") or ("shofha:" + slug)
+            url = shofha.catalog_url(slug, spage)
+            html = shofha.fetch_html(url)
+            items = shofha.parse_listing(html, "series", cat)
+            # fold each episode into its series family (1 canonical + hidden members)
+            if items:
+                self._fold_shofha(items, touch=job.get("touch", True),
+                                  mark_new=job.get("mark_new", False))
+            if spage == 1:
+                mx = shofha._max_page(html)
+                if mx:
+                    db.meta_set("shofha_max_" + cat, mx)
+            return None, None
         else:
             return None, None
         return items, cat
+
+    def _fold_shofha(self, items, touch=False, mark_new=False):
+        """Group shofha episode rows into canonical series items + episodes.
+
+        Shofha is episode-only: every listing card is one episode
+        (``shofha:ep:<vid>``) of some series.  We create one canonical series
+        item per (source, title, season) family and attach each card as an
+        ``episodes`` row, so the detail page lists the whole season and the
+        stream resolves per episode.  Movies pass through untouched.
+        """
+        movies = [it for it in items if it.get("kind") == "movie"]
+        eps = [it for it in items if it.get("kind") == "series"]
+        if movies:
+            db.upsert_items(movies, touch=touch, mark_new=mark_new)
+        fams = {}
+        for it in eps:
+            fams.setdefault(it.get("family") or "", []).append(it)
+        for fam, rows in fams.items():
+            if not fam:
+                continue
+            rows.sort(key=lambda r: (int(r.get("season") or 1), int(r.get("ep_num") or 0)))
+            newest = rows[-1]
+            canon_id = shofha.series_id_for(newest["title"])
+            # keep the existing canonical if one already exists for this title
+            existing = db.get_item(canon_id)
+            canon = {
+                "id": canon_id,
+                "source": "shofha",
+                "kind": "series",
+                "title": newest["title"],
+                "base_title": newest.get("base_title") or newest["title"],
+                "season": int(newest.get("season") or 1),
+                "ep_num": int(newest.get("ep_num") or 0),
+                "poster": newest.get("poster") or "",
+                "backdrop": newest.get("backdrop") or "",
+                "year": (existing or {}).get("year") or "",
+                "genres": (existing or {}).get("genres") or "",
+                "plot": (existing or {}).get("plot") or "",
+                "quality": "HD",
+                "ep_count": int((existing or {}).get("ep_count") or 0) + len(rows),
+                "family": fam,
+                "canonical": 1,
+                "hidden": 0,
+                "ep_hint": 1,
+                "extra": "",
+                "url": newest.get("url") or "",
+            }
+            db.upsert_items([canon], touch=touch, mark_new=mark_new)
+            ep_rows = []
+            for r in rows:
+                ep_rows.append({
+                    "id": r["id"],
+                    "source": "shofha",
+                    "season": int(r.get("season") or 1),
+                    "num": int(r.get("ep_num") or 0),
+                    "title": ("الحلقة %d" % int(r.get("ep_num") or 0)) if r.get("ep_num") else r["title"],
+                    "poster": r.get("poster") or "",
+                    "url": r.get("url") or "",
+                    "duration": r.get("duration") or "",
+                })
+            if ep_rows:
+                db.upsert_episodes(canon_id, "shofha", ep_rows)
 
     def _laroza_fast(self):
         jobs = []
@@ -378,7 +457,30 @@ class Indexer:
             jobs.append({"kind": "ddr_ramadan", "slug": slug, "year": yr,
                          "touch": False, "mark_new": False})
         jobs.extend(self._laroza_fast())
+        jobs.extend(self._shofha_fast())
         jobs.append({"kind": "myseed_fresh"})
+        return jobs
+
+    def _shofha_fast(self):
+        jobs = []
+        for label, slug, kind in shofha.CATEGORIES:
+            if slug in ("adult-movies", "coming-soon"):
+                continue
+            jobs.append({"kind": "shofha_list", "slug": slug,
+                         "cat": "shofha:" + slug, "page": 1,
+                         "touch": True, "mark_new": True})
+        return jobs
+
+    def _shofha_sweep(self):
+        jobs = []
+        for label, slug, kind in shofha.CATEGORIES:
+            if slug in ("adult-movies", "coming-soon"):
+                continue
+            cat = "shofha:" + slug
+            mx = self._int_meta("shofha_max_" + cat, 0)
+            for p in range(2, min(mx, 60) + 1):
+                jobs.append({"kind": "shofha_list", "slug": slug,
+                             "cat": cat, "page": p, "touch": False})
         return jobs
 
     @staticmethod
@@ -396,6 +498,7 @@ class Indexer:
         before akwam/ddr back pages."""
         jobs = []
         jobs.extend(self._laroza_sweep())
+        jobs.extend(self._shofha_sweep())
         for t in ("movie", "series"):
             mx = max(3, self._int_meta("akwam_max_" + t, SWEEP_DEFAULT_AKWAM[t]))
             for p in range(3, mx + 1):
