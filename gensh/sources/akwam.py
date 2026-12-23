@@ -37,7 +37,7 @@ def list_urls(kind, page):
 
 
 def parse_listing(html, kind, cat=None):
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html, "html.parser")
     out, seen = [], set()
     for box in soup.select(".entry-box"):
         a = box.select_one("h3.entry-title a") or box.select_one("a[href*='/series/'], a[href*='/movie/']")
@@ -103,7 +103,7 @@ def _meta(soup, prop):
 
 
 def parse_detail(html, item):
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html, "html.parser")
     patch = {}
     h1 = soup.find("h1")
     title = clean(h1.get_text(" ", strip=True)) if h1 else ""
