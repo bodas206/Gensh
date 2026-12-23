@@ -86,7 +86,7 @@ def _pick_img(tag):
 
 
 def parse_listing(html, cat=None):
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html, "html.parser")
     out, seen = [], set()
     for a in soup.find_all("a", href=True):
         href = canon_url(urljoin(BASE, a["href"]))
@@ -149,7 +149,7 @@ def parse_listing(html, cat=None):
 
 
 def parse_detail(html, item):
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html, "html.parser")
     patch = {}
     title = ""
     h1 = soup.find("h1")
@@ -276,7 +276,7 @@ def ramadan_series(slug, year, fetch_budget=80):
     from concurrent.futures import ThreadPoolExecutor
     import json as _json
     page = net.text(cat_url(slug, 1), referer=BASE, timeout=(5, 12), retries=1)
-    soup = BeautifulSoup(page, "lxml")
+    soup = BeautifulSoup(page, "html.parser")
     cards, seen_vid = [], set()
     for wrap in soup.select(".pm-video-thumb"):
         a = wrap.find("a", href=re.compile(r"watch\.php\?vid="))
