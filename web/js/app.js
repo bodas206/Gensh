@@ -5,8 +5,8 @@
   const view = $('#view');
   const topbar = $('#topbar');
 
-  const SRC_LABEL = { ddr: 'دراما كافيه', akwam: 'أكوام', laroza: 'لاروزا', myseed: 'ماي سيد' };
-  const SRC_ORDER = ['all', 'ddr', 'akwam', 'laroza', 'myseed'];
+  const SRC_LABEL = { ddr: 'دراما كافيه', akwam: 'أكوام', laroza: 'لاروزا', myseed: 'ماي سيد', shofha: 'شوفها' };
+  const SRC_ORDER = ['all', 'ddr', 'akwam', 'laroza', 'myseed', 'shofha'];
   const SORTS = [
     { v: 'new', t: 'الأحدث' },
     { v: 'rating', t: 'الأعلى تقييمًا' },
