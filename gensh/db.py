@@ -190,11 +190,17 @@ class _CloudCatalog:
     def _fetch(self, rel, timeout=45):
         import requests
         last = None
-        for base in CDN_BASES:
+        # jsDelivr sits in front of GitHub with a CDN cache that can lag behind
+        # a freshly pushed shard (or 404 a brand-new branch state).  Try the
+        # canonical raw mirror first so the function always sees the latest
+        # publish; fall back to the CDN only if raw is unreachable.
+        bases = tuple(reversed(CDN_BASES))
+        for base in bases:
             try:
                 r = requests.get(base + rel, timeout=timeout)
                 if r.status_code == 200:
                     return r.content
+                last = "http %s" % r.status_code
             except Exception as e:  # noqa: BLE001
                 last = e
         raise RuntimeError("shard fetch failed: %s (%s)" % (rel, last))
@@ -1001,6 +1007,46 @@ def upsert_episodes(item_id, source, eps):
                  row["title"], row["poster"], row["url"], row["duration"], row["ord"],
                  row["qualities"]))
             n += 1
+        c.commit()
+        _sidx["dirty"] = True
+        return n
+
+
+def upsert_episodes_bulk(pairs):
+    """Local-only: store episodes for many items in one transaction.
+
+    ``pairs`` is an iterable of ``(item_id, source, eps)`` exactly like
+    :func:`upsert_episodes`, batched so a full crawl does not commit per show.
+    """
+    if is_cloud() or not pairs:
+        return 0
+    with _lock:
+        c = _local_conn()
+        n = 0
+        for item_id, source, eps in pairs:
+            for e in eps or ():
+                row = {
+                    "id": e.get("id"),
+                    "item_id": item_id,
+                    "source": e.get("source") or source,
+                    "season": e.get("season") or 1,
+                    "num": e.get("num") or 0,
+                    "title": e.get("title") or "",
+                    "poster": e.get("poster") or "",
+                    "url": e.get("url") or "",
+                    "duration": e.get("duration") or "",
+                    "ord": e.get("ord") or 0,
+                    "qualities": e.get("qualities") or "",
+                }
+                if not row["id"]:
+                    continue
+                c.execute(
+                    "INSERT OR REPLACE INTO episodes (id,item_id,source,season,num,title,poster,"
+                    "url,duration,ord,qualities) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (row["id"], row["item_id"], row["source"], row["season"], row["num"],
+                     row["title"], row["poster"], row["url"], row["duration"], row["ord"],
+                     row["qualities"]))
+                n += 1
         c.commit()
         _sidx["dirty"] = True
         return n
