@@ -145,7 +145,7 @@ def warm_home_ids():
 
 def _src_arg():
     s = (request.args.get("source") or "").strip().lower()
-    return s if s in ("ddr", "akwam", "laroza", "myseed") else ""
+    return s if s in ("ddr", "akwam", "laroza", "myseed", "shofha") else ""
 
 
 def build_home(source=None):
@@ -254,13 +254,14 @@ SOURCES_META = [
     {"id": "akwam", "name": "أكوام", "short": "أكوام"},
     {"id": "laroza", "name": "لاروزا", "short": "لاروزا"},
     {"id": "myseed", "name": "ماي سيد", "short": "ماي سيد"},
+    {"id": "shofha", "name": "شوفها", "short": "شوفها"},
 ]
 
 
 def _sections():
     """Filter sections (قسم) for the Series/Movies hubs: one unified Ramadan
     section (all years, all platforms) + every platform's own categories."""
-    from gensh.sources import ddr, laroza, myseed
+    from gensh.sources import ddr, laroza, myseed, shofha
     cats = db.counts_by_cats("")
     out = []
     ram_total = sum(sum(srcs.values()) for _y, srcs in db.ramadan_years())
@@ -282,6 +283,11 @@ def _sections():
     for label, slug, kind in myseed.HUB_CATS:
         out.append({"id": "myseed:" + slug, "label": label, "kind": kind, "source": "myseed",
                     "count": cats.get("myseed:" + slug, 0)})
+    for label, slug, kind in shofha.HUB_CATS:
+        if slug in ("adult-movies", "coming-soon"):
+            continue
+        out.append({"id": "shofha:" + slug, "label": label, "kind": kind,
+                    "source": "shofha", "count": cats.get("shofha:" + slug, 0)})
     return out
 
 
@@ -291,7 +297,7 @@ def api_categories():
     ram = db.ramadan_years()
     cats = db.counts_by_cats("")
     by_src = {s: db.count(kind=None, source=s) if s != "all" else db.count()
-              for s in ("all", "ddr", "akwam", "laroza", "myseed")}
+              for s in ("all", "ddr", "akwam", "laroza", "myseed", "shofha")}
     return jsonify({
         "sources": SOURCES_META,
         "counts": by_src,
@@ -336,7 +342,7 @@ def live_search(q, budget=4.5):
         if hit and now - hit[0] < (SEARCH_LIVE_TTL if hit[1] else 45):
             return False, hit[1]
     ex = ThreadPoolExecutor(max_workers=4)
-    futs = [ex.submit(_live_source, n, q) for n in ("akwam", "ddr", "laroza", "myseed")]
+    futs = [ex.submit(_live_source, n, q) for n in ("akwam", "ddr", "laroza", "myseed", "shofha")]
     deadline = time.time() + budget
     finished = True
     for f in futs:
@@ -894,7 +900,7 @@ if __name__ == "__main__":
         pass
 
     def _prewarm_sources():
-        for s in ("ddr", "akwam", "laroza", "myseed"):
+        for s in ("ddr", "akwam", "laroza", "myseed", "shofha"):
             try:
                 d = build_home(s)
                 with _home_lock:
