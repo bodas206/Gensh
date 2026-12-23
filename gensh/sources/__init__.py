@@ -37,13 +37,11 @@ SOURCES = {"ddr": ddr, "akwam": akwam, "laroza": laroza, "myseed": myseed, "shof
 # in each adapter stays the preferred choice while it answers.
 ALTERNATES = {
     "ddr": ("https://ddramacafe-tv.skin/", "https://dramacafe-tv.net/",
-            "https://w1.dramacafe-tv.net/", "https://dramacafe.tv/"),
-    "akwam": ("https://akwam.ss/", "https://akwam.vip/", "https://akwam.co/",
-              "https://akwam.cx/", "https://akwam.top/", "https://akwam.one/"),
-    "laroza": ("https://laroza1.forum/", "https://laroza.tv/", "https://laroza.net/",
-               "https://laroza.site/", "https://larozatv.com/"),
-    "myseed": ("https://myseed.sbs/", "https://myseed.live/", "https://myseed.tv/",
-               "https://myseed.shop/"),
+            "https://w1.dramacafe-tv.net/"),
+    "akwam": ("https://akwam.ss/", "https://akwam.top/", "https://akwam.one/"),
+    "laroza": ("https://laroza-tv.quest/", "https://laroza1.forum/",
+               "https://larozatv.com/"),
+    "myseed": ("https://myseed.sbs/", "https://myseed.tv/"),
     "shofha": ("https://w.shofha.tv/", "https://shofha.tv/", "https://www.shofha.tv/"),
 }
 
