@@ -231,7 +231,8 @@ def probe(src, timeout=6):
         # the lightest page each site has (search or the home page itself)
         r = net.get(url, referer=getattr(src_mod, "REFERER", None),
                     headers=getattr(src_mod, "FETCH_HEADERS", None),
-                    timeout=(4, timeout), retries=0, verify=False, stream=True)
+                    timeout=(4, timeout), retries=0, verify=False, stream=True,
+                    bypass_breaker=True)
         code = r.status_code
         try:
             r.close()

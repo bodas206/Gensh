@@ -519,9 +519,9 @@ def api_play():
             except Exception as e:  # noqa: BLE001
                 err = e
                 app.logger.warning("play re-resolve failed %s: %s", ep["id"], e)
-        # 2) last-known cached stream even if its cache TTL expired
+        # 2) last-known cached stream, only if its signed token has not expired
         try:
-            if db.streams_like(ep["id"]):
+            if catalog.has_fresh_stream(ep["id"]):
                 return jsonify(play_payload(ep, it, force=False, q=q, stale=True))
         except Exception:  # noqa: BLE001
             pass
@@ -530,7 +530,7 @@ def api_play():
         # first, it costs nothing and often still plays)
         err = RuntimeError("source %s is down" % ep["source"])
         try:
-            if db.streams_like(ep["id"]):
+            if catalog.has_fresh_stream(ep["id"]):
                 return jsonify(play_payload(ep, it, force=False, q=q, stale=True))
         except Exception:  # noqa: BLE001
             pass
@@ -790,6 +790,15 @@ def _img_prune():
         pass
 
 
+def _img_file(path, mimetype=None, max_age=31536000):
+    resp = send_file(path, mimetype=mimetype or "image/jpeg", max_age=max_age, conditional=True)
+    cc = "public, max-age=%d, immutable, s-maxage=%d" % (max_age, max_age)
+    resp.headers["Cache-Control"] = cc
+    resp.headers["CDN-Cache-Control"] = "public, s-maxage=%d, immutable" % max_age
+    resp.headers["Vercel-CDN-Cache-Control"] = "public, s-maxage=%d, immutable" % max_age
+    return resp
+
+
 @app.get("/img")
 def img_proxy():
     u = request.args.get("u") or ""
@@ -813,12 +822,12 @@ def img_proxy():
     h = hashlib.sha1(u.encode()).hexdigest()
     path = os.path.join(IMG_DIR, h)
     if os.path.exists(path):
-        return send_file(path, max_age=31536000)
+        return _img_file(path)
     with _img_guard:
         lk = _img_locks.setdefault(h, threading.Lock())
     with lk:
         if os.path.exists(path):
-            return send_file(path, max_age=31536000)
+            return _img_file(path)
         try:
             r = net.get(u, referer=ref, verify=False, timeout=(6, 20), retries=1)
             data = r.content
@@ -828,7 +837,7 @@ def img_proxy():
             with open(path, "wb") as f:
                 f.write(data)
             _img_prune()
-            return send_file(path, mimetype=ct or "image/jpeg", max_age=31536000)
+            return _img_file(path, ct or "image/jpeg")
         except Exception:
             abort(404)
 

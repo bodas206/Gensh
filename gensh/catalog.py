@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs, urlparse
 
 from . import db, health, net, prefix, util
 from .sources import get as get_source
@@ -400,6 +401,36 @@ def stream_qualities(st):
     return [x for x in q if isinstance(x, dict) and x.get("label")]
 
 
+def stream_fresh(row, max_age=21600):
+    """True when a cached stream row can still play: signed CDN tokens carry
+    ``s=<epoch>&e=<seconds>`` in the query; unsigned rows fall back to age."""
+    if not row or not row.get("url"):
+        return False
+    now = time.time()
+    try:
+        q = parse_qs(urlparse(row["url"]).query)
+        if "s" in q and "e" in q:
+            exp = int(q["s"][0]) + int(q["e"][0])
+            if exp > now + 30:
+                return True
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        created = float(row.get("created") or 0)
+        return (not created) or (now - created <= max_age)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def has_fresh_stream(ep_id):
+    """Any cached row for this episode that is not expired (stale fallback)."""
+    try:
+        return any(stream_fresh(r) for r in db.streams_like(ep_id))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def resolve_stream(ep, force=False, q=None, allow_stale=False):
     """Return cached stream row for an episode; resolves by requested quality.
 
@@ -415,6 +446,17 @@ def resolve_stream(ep, force=False, q=None, allow_stale=False):
     ttl = 10 ** 9 if allow_stale else STREAM_TTL
 
     def _hit():
+        if allow_stale:
+            rows = [r for r in db.streams_like(ep_id) if r.get("url")]
+            fresh = [r for r in rows if stream_fresh(r)] or rows
+            if qlabel:
+                for r in fresh:
+                    if r.get("key") == ep_id + "|" + qlabel:
+                        return r
+            for r in fresh:
+                if r.get("key") == ep_id:
+                    return r
+            return fresh[0] if fresh else None
         if qlabel:
             row = db.get_stream(ep_id + "|" + qlabel, ttl=ttl)
             if row and row.get("url"):

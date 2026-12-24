@@ -70,8 +70,22 @@
     return n + ' حلقة';
   }
 
-  const artOf = (it) => (it && (it.backdropProxy || it.backdrop || it.posterProxy || it.poster)) || '';
-  const posterOf = (it) => (it && (it.posterProxy || it.poster || it.backdropProxy || it.backdrop)) || '';
+  // Direct CDN images first (fast, edge-cached upstream); /img proxy is the
+  // fallback for any host that blocks hotlinking.
+  const proxyOf = (u) => (u && /^https?:/i.test(u)) ? '/img?u=' + encodeURIComponent(u) : (u || PLACE);
+  const artOf = (it) => (it && (it.backdrop || it.poster || it.backdropProxy || it.posterProxy)) || '';
+  const posterOf = (it) => (it && (it.poster || it.backdrop || it.posterProxy || it.backdropProxy)) || '';
+  document.addEventListener('error', (e) => {
+    const img = e.target;
+    if (!img || img.tagName !== 'IMG') return;
+    const cur = img.getAttribute('src') || '';
+    if (!img.dataset.fb && /^https?:/i.test(cur)) {
+      img.dataset.fb = '1';
+      img.src = proxyOf(cur);
+      return;
+    }
+    if (cur !== PLACE) { img.classList.add('loaded'); img.src = PLACE; }
+  }, true);
 
   function beginView() {
     viewSeq += 1;
@@ -93,9 +107,8 @@
       io.unobserve(img);
       const src = img.getAttribute('data-src');
       if (!src) continue;
-      img.src = src;
       img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
-      img.addEventListener('error', () => { img.classList.add('loaded'); img.src = PLACE; }, { once: true });
+      img.src = src;
     }
   }, { rootMargin: '500px 0px' });
 
@@ -1172,7 +1185,7 @@
         return `
         <button class="ep-card enter" style="--i:${i % 14}" data-ep="${esc(e.id)}">
           <div class="ep-thumb">
-            ${e.poster ? `<img data-src="${esc(e.posterProxy || e.poster)}" alt="" loading="lazy" src="${PLACE}">` : ''}
+            ${e.poster ? `<img data-src="${esc(e.poster || e.posterProxy)}" alt="" loading="lazy" src="${PLACE}">` : ''}
             <div class="ep-num">${e.num}</div>
           </div>
           <div class="ep-meta">

@@ -63,7 +63,7 @@ def _src_of(url):
         return "ddr"
     if "dl365s" in host:
         return "akwam"
-    if "okhd" in host or "vidspeed" in host:
+    if "okhd" in host:
         return "laroza"
     return ""
 
@@ -77,7 +77,8 @@ def _is_media(url):
     return any(u.split("?")[0].endswith(e) for e in _MEDIA_EXT)
 
 
-def get(url, referer=None, headers=None, timeout=(5, 10), retries=1, verify=True, stream=False):
+def get(url, referer=None, headers=None, timeout=(5, 10), retries=1, verify=True, stream=False,
+        bypass_breaker=False):
     """GET with retry + TLS fallback. Returns a Response or raises the last error.
 
     Retries only on errors that can actually heal by retrying (5xx, timeouts,
@@ -89,7 +90,7 @@ def get(url, referer=None, headers=None, timeout=(5, 10), retries=1, verify=True
     # Skipped for media hosts (CDNs/streams): a blocked page host must not
     # block its CDN, and streaming traffic is handled by the playback layer.
     src = _src_of(url)
-    if src and not _is_media(url):
+    if src and not bypass_breaker and not _is_media(url):
         try:
             from . import health
             if not health.usable(src):

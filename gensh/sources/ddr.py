@@ -10,6 +10,9 @@ from ..packer import unpack
 from ..util import (base_title, clean, ep_number, is_series_stub, norm, season_of, to_float, to_int, year_of)
 
 BASE = "https://ddramacafe-tv.skin/"
+# The entry host redirects to a short-lived mirror; keep probing the stable
+# entry host instead of persisting a flaky redirect target as the base.
+PIN_BASE = True
 _OLD_HOST = re.compile(r"^https?://[a-z0-9.-]*dramacafe-tv\.net(?=/|$)", re.I)
 
 # Cloudflare in front of this host rejects a browser-like ``Accept:
@@ -18,7 +21,11 @@ _OLD_HOST = re.compile(r"^https?://[a-z0-9.-]*dramacafe-tv\.net(?=/|$)", re.I)
 # from net.get()/the session and override with what actually passes.
 FETCH_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                               "AppleWebKit/537.36 (KHTML, like Gecko) "
-                              "Chrome/131.0.0.0 Safari/537.36"}
+                              "Chrome/131.0.0.0 Safari/537.36",
+                 # Cloudflare returns its 915-byte 403 for the session's full
+                 # Accept (...application/xml;q=0.9,*/*;q=0.8) header; a plain
+                 # text/html Accept is accepted.
+                 "Accept": "text/html"}
 
 
 def canon_url(u):

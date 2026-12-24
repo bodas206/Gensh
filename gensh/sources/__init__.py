@@ -65,6 +65,9 @@ def _meta_base_key(name):
 
 def current_base(name):
     """Best known working base (persisted choice, else module default)."""
+    mod = SOURCES.get(name)
+    if mod is not None and getattr(mod, "PIN_BASE", False):
+        return getattr(mod, "BASE", "") or ""
     try:
         from .. import db
         saved = (db.meta_get(_meta_base_key(name), "") or "").strip()
@@ -101,7 +104,8 @@ def _try_probe(url, mod, timeout=6):
     try:
         r = net.get(url, referer=getattr(mod, "REFERER", None),
                     headers=getattr(mod, "FETCH_HEADERS", None),
-                    timeout=(4, timeout), retries=0, verify=False, stream=True)
+                    timeout=(4, timeout), retries=0, verify=False, stream=True,
+                    bypass_breaker=True)
         code = r.status_code
         final = r.url or url
         try:
@@ -145,7 +149,7 @@ def resolve(name, force=False, timeout=6):
     ok, final, _code = _try_probe(cur, mod, timeout)
     if ok:
         fbase = _base_from(final, cur)
-        if fbase and fbase != cur:
+        if fbase and fbase != cur and not getattr(mod, "PIN_BASE", False):
             _set_base(name, fbase)
             cur = fbase
         with _lock:
