@@ -46,6 +46,43 @@ const API = (() => {
     return fetch(base + path + qs(params), { method: 'POST', headers: { 'Accept': 'application/json' } });
   }
 
+  // Last-good browse pages, replayed when the network drops so a hub never goes
+  // blank mid-scroll. Session-scoped, newest query wins, capped so storage stays small.
+  const GOOD_KEY = 'gensh_browse_good';
+  const good = (() => {
+    try { return JSON.parse(sessionStorage.getItem(GOOD_KEY) || '{}') || {}; }
+    catch (_) { return {}; }
+  })();
+  let goodDirty = 0;
+  function goodGet(key) { return good[key]; }
+  function goodSet(key, v) {
+    good[key] = { t: Date.now(), v };
+    const keys = Object.keys(good);
+    if (keys.length > 60) {
+      keys.sort((a, b) => (good[a].t || 0) - (good[b].t || 0));
+      keys.slice(0, keys.length - 60).forEach((k) => { delete good[k]; });
+    }
+    if (Date.now() - goodDirty > 800) {
+      goodDirty = Date.now();
+      try { sessionStorage.setItem(GOOD_KEY, JSON.stringify(good)); } catch (_) {}
+    }
+  }
+
+  // One retry after a short pause for browse/API reads; transient edge errors
+  // (500/502/timeouts) recover on the second attempt.
+  async function retryGet(path, params, signal, tries) {
+    let last;
+    for (let i = 0; i < (tries || 3); i++) {
+      try { return await get(path, params, signal); }
+      catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        last = e;
+        if (i < (tries || 3) - 1) await new Promise((r) => setTimeout(r, 350 * (i + 1)));
+      }
+    }
+    throw last;
+  }
+
   return {
     home: (source, force) => {
       const src = (!source || source === 'all') ? '' : source;
@@ -73,10 +110,22 @@ const API = (() => {
     warm: (id) => get('/api/warm', { item: id }),
     warmEp: (ep) => get('/api/warm', { ep }),
     search: (q, signal) => cached('search:' + q, TTL.search, '/api/search', { q }, signal),
-    browse: (params, signal) => {
+    browse: async (params, signal) => {
       const p = Object.assign({ page: 1, sort: 'new', limit: 48, facets: 1 }, params || {});
       const key = 'browse:' + qs(p);
-      return cached(key, TTL.browse, '/api/browse', p, signal);
+      const hit = memGet(key, TTL.browse);
+      if (hit !== undefined) return hit;
+      try {
+        const v = await retryGet('/api/browse', p, signal, 3);
+        memSet(key, v);
+        goodSet(key, v);
+        return v;
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        const g = goodGet(key);
+        if (g && g.v) return Object.assign({}, g.v, { _stale: true });
+        throw e;
+      }
     },
     cont: () => cached('cont', TTL.cont, '/api/continue'),
     updates: (since) => cached('updates:' + since, TTL.updates, '/api/updates', { since }),

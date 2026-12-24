@@ -919,6 +919,33 @@ html,body,body *{font-family:var(--font) !important;font-weight:900 !important}
   .hub-count b{font-size:22px}
 }
 
+/* ---------- compact section picker (every category in one native select) ---------- */
+.sec-pick{
+  position:relative;display:inline-flex;align-items:center;gap:8px;height:36px;min-width:190px;
+  max-width:min(340px,100%);padding:0 13px;border-radius:11px;
+  background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.14);
+  transition:background .2s var(--ease),border-color .2s var(--ease);
+}
+.sec-pick:hover{background:rgba(255,255,255,.09)}
+.sec-pick:focus-within{border-color:rgba(48,209,88,.55);box-shadow:0 0 0 4px rgba(48,209,88,.1)}
+.sec-pick .sec-pick-l{font-size:12px;color:var(--muted);font-weight:500;flex:none}
+.sec-pick select{
+  appearance:none;-webkit-appearance:none;flex:1;min-width:0;height:100%;
+  background:transparent;border:0;outline:none;color:#eafff2;font-size:12.5px;font-weight:650;
+  cursor:pointer;text-overflow:ellipsis;padding-inline-end:16px;
+}
+.sec-pick select option{background:#0b110e;color:#eafff2}
+.sec-pick .caret{position:absolute;inset-inline-end:12px;pointer-events:none}
+.hub-bar #hub-sections{display:flex;flex-direction:row;align-items:center;gap:8px;overflow:visible;padding:0}
+
+/* ---------- stale fallback pill on hub count ---------- */
+.hub-stale{
+  display:inline-flex;align-items:center;height:20px;padding:0 8px;margin-inline-start:6px;
+  border-radius:999px;font-size:10.5px;font-weight:700;letter-spacing:.2px;
+  background:rgba(255,197,66,.12);color:#ffd479;border:1px solid rgba(255,197,66,.22);
+}
+.grid.stale{opacity:.96}
+
 @media (prefers-reduced-motion:reduce){
   *{animation-duration:.001ms!important;transition-duration:.001ms!important}
 }

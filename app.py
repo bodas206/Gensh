@@ -88,6 +88,7 @@ def ser(r):
         "ep_count": (r.get("ep_count") or 0) if r["kind"] == "series" else 0,
         "genres": r.get("genres") or "",
         "plot": r.get("plot") or "",
+        "key": (r.get("_key") if isinstance(r, dict) else None) or "all",
     }
 
 
@@ -145,7 +146,15 @@ def warm_home_ids():
 
 def _src_arg():
     s = (request.args.get("source") or "").strip().lower()
-    return s if s in ("ddr", "akwam", "laroza", "myseed", "shofha") else ""
+    # Active platforms only; `shofha` is retired from public browse. A stale
+    # explicit link to a retired platform must yield nothing, not "all" results.
+    if s and s not in catalog.ENABLED_SOURCES:
+        return "__retired__"
+    return s if s in catalog.ENABLED_SOURCES else ""
+
+
+def _retired_source():
+    return _src_arg() == "__retired__"
 
 
 def build_home(source=None):
@@ -180,6 +189,8 @@ def _refresh_home_async(source=""):
 @app.get("/api/home")
 def api_home():
     source = _src_arg()
+    if source == "__retired__":
+        return jsonify({"hero": [], "rows": [], "source": (request.args.get("source") or "").strip().lower()})
     if request.args.get("fresh") == "1":
         # client detected new releases (or pulled to refresh): rebuild synchronously
         data = build_home(source or None)
@@ -236,6 +247,13 @@ def api_browse():
     sort = request.args.get("sort") or "new"
     page = max(1, util.to_int(request.args.get("page"), 1))
     limit = min(60, max(10, util.to_int(request.args.get("limit"), 40)))
+    if source == "__retired__":
+        # retired platform: a stale ?source= link resolves to nothing
+        out = {"items": [], "page": page, "kind": kind, "total": 0, "has_more": False,
+               "source": (request.args.get("source") or "").strip().lower(), "ramadan": ramadan}
+        if request.args.get("facets") in ("1", "true", "yes"):
+            out["facets"] = {"years": [], "genres": [], "sources": {}, "kinds": {}}
+        return jsonify(out)
     items, total = db.browse(kind=kind, source=source, cat=cat, q=q, year=year,
                              genre=genre, ramadan=ramadan, sort=sort, limit=limit,
                              offset=(page - 1) * limit)
@@ -243,8 +261,12 @@ def api_browse():
            "total": total, "has_more": page * limit < total,
            "source": source or "all", "ramadan": ramadan}
     if request.args.get("facets") in ("1", "true", "yes"):
-        out["facets"] = db.facets(kind=kind, source=source, cat=cat, q=q, ramadan=ramadan,
-                                  year=year, genre=genre)
+        fac = db.facets(kind=kind, source=source, cat=cat, q=q, ramadan=ramadan,
+                        year=year, genre=genre)
+        if not source:
+            fac["sources"] = {k: v for k, v in (fac.get("sources") or {}).items()
+                              if k in catalog.ENABLED_SOURCES}
+        out["facets"] = fac
     return jsonify(out)
 
 
@@ -254,14 +276,14 @@ SOURCES_META = [
     {"id": "akwam", "name": "أكوام", "short": "أكوام"},
     {"id": "laroza", "name": "لاروزا", "short": "لاروزا"},
     {"id": "myseed", "name": "ماي سيد", "short": "ماي سيد"},
-    {"id": "shofha", "name": "شوفها", "short": "شوفها"},
+    {"id": "shofha", "name": "شوفها", "short": "شوفها", "retired": True},
 ]
 
 
 def _sections():
     """Filter sections (قسم) for the Series/Movies hubs: one unified Ramadan
     section (all years, all platforms) + every platform's own categories."""
-    from gensh.sources import ddr, laroza, myseed, shofha
+    from gensh.sources import ddr, laroza, myseed
     cats = db.counts_by_cats("")
     out = []
     ram_total = sum(sum(srcs.values()) for _y, srcs in db.ramadan_years())
@@ -283,23 +305,26 @@ def _sections():
     for label, slug, kind in myseed.HUB_CATS:
         out.append({"id": "myseed:" + slug, "label": label, "kind": kind, "source": "myseed",
                     "count": cats.get("myseed:" + slug, 0)})
-    for label, slug, kind in shofha.HUB_CATS:
-        if slug in ("adult-movies", "coming-soon"):
-            continue
-        out.append({"id": "shofha:" + slug, "label": label, "kind": kind,
-                    "source": "shofha", "count": cats.get("shofha:" + slug, 0)})
     return out
 
 
 @app.get("/api/categories")
 def api_categories():
     """Static platform list + live counts per hub/split + Ramadan years."""
+    # active platforms only: `shofha` stays in the database and the adapter
+    # registry but is retired from every public count and label.
+    active = tuple(catalog.ENABLED_SOURCES)
+    def _cnt(kind=None, source=None):
+        if source and source not in active:
+            return 0
+        return db.count(kind=kind, source=source)
+
     ram = db.ramadan_years()
     cats = db.counts_by_cats("")
-    by_src = {s: db.count(kind=None, source=s) if s != "all" else db.count()
-              for s in ("all", "ddr", "akwam", "laroza", "myseed", "shofha")}
+    by_src = {s: _cnt(kind=None, source=s) if s != "all" else db.count()
+              for s in ("all",) + active}
     return jsonify({
-        "sources": SOURCES_META,
+        "sources": [x for x in SOURCES_META if not x.get("retired")],
         "counts": by_src,
         "kind_counts": {k: db.count(kind=k) for k in ("movie", "series")},
         "ramadan_years": [{"year": y, "sources": srcs, "total": sum(srcs.values())}
@@ -342,7 +367,7 @@ def live_search(q, budget=4.5):
         if hit and now - hit[0] < (SEARCH_LIVE_TTL if hit[1] else 45):
             return False, hit[1]
     ex = ThreadPoolExecutor(max_workers=4)
-    futs = [ex.submit(_live_source, n, q) for n in ("akwam", "ddr", "laroza", "myseed", "shofha")]
+    futs = [ex.submit(_live_source, n, q) for n in tuple(catalog.ENABLED_SOURCES)]
     deadline = time.time() + budget
     finished = True
     for f in futs:
@@ -379,9 +404,11 @@ def _local_search(q, limit=48, source=None):
 @app.get("/api/search")
 def api_search():
     q = (request.args.get("q") or "").strip()
-    source = _src_arg() or None
+    if _retired_source():
+        return jsonify({"items": [], "live": False})
     if len(q) < 2:
         return jsonify({"items": [], "live": False})
+    source = _src_arg() or None
     items = _local_search(q, source=source)
     live = False
     strong = any(i.get("_strong") for i in items[:4])
@@ -909,7 +936,7 @@ if __name__ == "__main__":
         pass
 
     def _prewarm_sources():
-        for s in ("ddr", "akwam", "laroza", "myseed", "shofha"):
+        for s in tuple(catalog.ENABLED_SOURCES):
             try:
                 d = build_home(s)
                 with _home_lock:

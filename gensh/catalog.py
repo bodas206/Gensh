@@ -23,10 +23,16 @@ STREAM_TTL = 2100
 # Bump this when the next Ramadan season is indexed (2027 -> 2027).
 RAMADAN_YEAR = "2026"
 
+# Platforms that actually play (the four active ones). shofha is retired from
+# the public catalogue: its cards stay in the cloud data but never surface in
+# Home, browse or the UI.
+ENABLED_SOURCES = ("ddr", "laroza", "akwam", "myseed")
+RETIRED_SOURCES = ("shofha",)
+
 # (title, category slug, sort, style) — keep in sync with /api/home
 HOME_ROWS = [
-    ("الترندي المصري · الأكثر رواجًا", "__eg__", "hot", "wide"),
     ("أحدث الإضافات", "__fresh__", "new", ""),
+    ("الترندي المصري · الأكثر رواجًا", "__eg__", "hot", "wide"),
     ("رمضان " + RAMADAN_YEAR, "__ramadan__", "new", ""),
     ("أحدث المسلسلات", "__series_new__", "new", ""),
     ("أحدث الأفلام", "__movies_new__", "new", ""),
@@ -693,7 +699,7 @@ def eg_trend(limit=24, source=None):
     Rows are interleaved so the top of the rail mixes ready-to-play series,
     fresh Arabic movies and top-rated classics from all enabled platforms."""
     lists = []
-    use = (lambda s: source in (None, s))
+    use = (lambda s: (source in (None, s)) and (s in ENABLED_SOURCES))
     if use("ddr"):
         series = _poster_seq(db.query(source="ddr", kind="series", sort="new", limit=60))
         ready = [x for x in series if (x.get("ep_count") or 0) > 0]
@@ -723,12 +729,50 @@ def eg_trend(limit=24, source=None):
     return _interleave(lists, limit)
 
 
+def _interleave_by_seen(lists, limit):
+    """Round-robin across platforms, always preferring the most recent item."""
+    lists = [lst for lst in lists if lst]
+    out, seen = [], set()
+    idx = [0] * len(lists)
+    while len(out) < limit:
+        best = -1
+        for n, lst in enumerate(lists):
+            while idx[n] < len(lst) and lst[idx[n]].get("id") in seen:
+                idx[n] += 1
+            if idx[n] >= len(lst):
+                continue
+            if best < 0 or (lst[idx[n]].get("seen") or 0) > (lists[best][idx[best]].get("seen") or 0):
+                best = n
+        if best < 0:
+            break
+        it = lists[best][idx[best]]
+        idx[best] += 1
+        seen.add(it["id"])
+        out.append(it)
+    return out
+
+
+def _ready(rows):
+    """Playable with artwork first; never let a blank/unplayable lead a rail."""
+    out = [x for x in rows
+           if (x.get("ep_count") or 0) > 0 and x.get("poster")]
+    if out:
+        return out
+    out = [x for x in rows if x.get("poster")]
+    return out or list(rows)
+
+
 def fresh_items(limit=24, source=None):
-    """Newest arrivals from every platform (Egyptian-first interleave)."""
+    """Newest arrivals from every platform, latest first.
+
+    Only rows that actually play (episode count > 0) and carry artwork are
+    shown, so the Home rail never opens on an unplayable or blank card."""
     if source:
-        return db.query(source=source, sort="new", limit=limit)
-    seqs = [db.query(source=s, sort="new", limit=limit) for s in ("ddr", "laroza", "akwam", "myseed")]
-    return _interleave(seqs, limit)
+        rows = db.query(source=source, sort="new", limit=limit * 4)
+        return _ready(rows)[:limit]
+    seqs = [_ready(db.query(source=s, sort="new", limit=limit * 4))[:limit]
+            for s in ENABLED_SOURCES]
+    return _interleave_by_seen(seqs, limit)
 
 
 def _row_items(cat, sort, limit, source=None):
@@ -742,18 +786,31 @@ def _row_items(cat, sort, limit, source=None):
             rows, _total = db.browse(ramadan=True, ramadan_year=RAMADAN_YEAR, source=source,
                                      sort="new", limit=limit)
             return rows
-        # mixed row: newest from every platform, round-robin so all 4 show up
+        # mixed row: newest from every platform, latest first
         seqs = [db.browse(ramadan=True, ramadan_year=RAMADAN_YEAR, source=s, sort="new",
-                          limit=limit)[0] for s in ("ddr", "laroza", "akwam", "myseed")]
-        return _interleave(seqs, limit)
+                          limit=limit)[0] for s in ENABLED_SOURCES]
+        return _interleave_by_seen(seqs, limit)
     if cat == "__series_new__":
-        return db.query(kind="series", source=source, sort="new", limit=limit)
+        if source:
+            return _ready(db.query(kind="series", source=source, sort="new", limit=limit * 3))[:limit]
+        seqs = [_ready(db.query(kind="series", source=s, sort="new", limit=limit * 3))[:limit]
+                for s in ENABLED_SOURCES]
+        return _interleave_by_seen(seqs, limit)
     if cat == "__movies_new__":
-        return db.query(kind="movie", source=source, sort="new", limit=limit)
+        if source:
+            return _ready(db.query(kind="movie", source=source, sort="new", limit=limit * 3))[:limit]
+        seqs = [_ready(db.query(kind="movie", source=s, sort="new", limit=limit * 3))[:limit]
+                for s in ENABLED_SOURCES]
+        return _interleave_by_seen(seqs, limit)
     if source and cat.startswith("__"):
         return []
-    return db.query(cat=cat, source=source if not cat.startswith("__") else None,
-                    sort=sort, limit=limit)
+    if cat.startswith("__") or source in ENABLED_SOURCES:
+        return db.query(cat=cat, source=source if not cat.startswith("__") else None,
+                        sort=sort, limit=limit)
+    # not a synthetic row and no explicit source: merge the four active platforms,
+    # newest first (retired sources like shofha never leak into Home).
+    seqs = [db.query(cat=cat, source=s, sort=sort, limit=limit) for s in ENABLED_SOURCES]
+    return _interleave_by_seen(seqs, limit)
 
 
 def home_items(per_row=24, source=None):
@@ -768,7 +825,7 @@ def home_items(per_row=24, source=None):
         items = _row_items(cat, sort, per_row, source=source)
         if not items and source and cat.startswith("__"):
             continue
-        if cat == "__eg__":
+        if cat == "__fresh__" and not hero:
             hero = [x for x in items if x.get("poster")][:6]
         rows.append({"title": title, "items": items, "style": style, "cat": cat, "sort": sort})
     return hero, rows

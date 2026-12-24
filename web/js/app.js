@@ -5,8 +5,8 @@
   const view = $('#view');
   const topbar = $('#topbar');
 
-  const SRC_LABEL = { ddr: 'دراما كافيه', akwam: 'أكوام', laroza: 'لاروزا', myseed: 'ماي سيد', shofha: 'شوفها' };
-  const SRC_ORDER = ['all', 'ddr', 'akwam', 'laroza', 'myseed', 'shofha'];
+  const SRC_LABEL = { ddr: 'دراما كافيه', akwam: 'أكوام', laroza: 'لاروزا', myseed: 'ماي سيد' };
+  const SRC_ORDER = ['all', 'ddr', 'akwam', 'laroza', 'myseed'];
   const SORTS = [
     { v: 'new', t: 'الأحدث' },
     { v: 'rating', t: 'الأعلى تقييمًا' },
@@ -217,6 +217,7 @@
     if (el && el.dataset.ep) warmEp(el.dataset.ep);
   }, true);
 
+  const S_EP = 'مسلسل', S_MOVIE = 'فيلم', S_OPEN = 'افتح الصفحة', S_WATCH = 'شاهد';
   /* --------------------------------------------------------------- cards */
   function remember(items) {
     (items || []).forEach((it) => { if (it && it.id) state.items.set(it.id, it); });
@@ -228,30 +229,36 @@
     return items || [];
   }
 
+  function itemHash(id) {
+    return '#/item/' + encodeURIComponent(id || '');
+  }
+
   function card(item, opts = {}) {
     const wide = opts.wide;
     const pct = opts.pct;
-    const sub = [item.year, item.kind === 'series' ? 'مسلسل' : 'فيلم', item.quality].filter(Boolean);
+    const sub = [item.year, item.kind === 'series' ? S_EP : S_MOVIE, item.quality].filter(Boolean);
     const badge = item.kind === 'series'
-      ? `<span class="card-badge">${item.ep_count ? epsLabel(item.ep_count) : 'حلقات'}</span>` : '';
+      ? `<span class="card-badge">${item.ep_count ? epsLabel(item.ep_count) : S_EP}</span>` : '';
     const rate = item.rating ? `<span class="card-rate">${STAR}${item.rating.toFixed(1)}</span>` : '';
+    // A real anchor: cards can be dragged into a new Chrome tab, middle-clicked
+    // and copied like any other link. The click delegation still handles play.
     return `
     <article class="card ${wide ? 'wide' : ''} enter" style="--i:${opts.i != null ? opts.i : 0}" data-id="${esc(item.id)}" data-kind="${esc(item.kind)}" tabindex="0">
-      <div class="card-inner">
-        <div class="card-media">
-          <img data-src="${esc(posterOf(item))}" alt="${esc(item.title)}" loading="lazy" decoding="async" src="${PLACE}">
+      <a class="card-inner" href="${esc(itemHash(item.id))}" draggable="true" aria-label="${esc(item.title)}">
+        <span class="card-media">
+          <img data-src="${esc(posterOf(item))}" alt="${esc(item.title)}" loading="lazy" decoding="async" draggable="false" src="${PLACE}">
           ${badge}${rate}
-          ${pct != null ? `<div class="card-progress"><i style="width:${Math.max(3, Math.min(100, pct))}%"></i></div>` : ''}
-          <div class="card-hover">
-            <div class="card-play">${PLAY}</div>
-            <span>${item.kind === 'series' ? 'شاهد الحلقة الأولى' : 'شاهد'}</span>
-          </div>
-        </div>
-        <div class="card-body">
-          <div class="card-name">${esc(item.title)}</div>
-          <div class="card-sub">${sub.map(esc).join('<i></i>')}</div>
-        </div>
-      </div>
+          ${pct != null ? `<span class="card-progress"><i style="width:${Math.max(3, Math.min(100, pct))}%"></i></span>` : ''}
+          <span class="card-hover">
+            <span class="card-play">${PLAY}</span>
+            <span>${item.kind === 'series' ? S_OPEN : S_WATCH}</span>
+          </span>
+        </span>
+        <span class="card-body">
+          <span class="card-name">${esc(item.title)}</span>
+          <span class="card-sub">${sub.map(esc).join('<i></i>')}</span>
+        </span>
+      </a>
     </article>`;
   }
 
@@ -724,15 +731,25 @@
     const f = state.hubFacets || {};
     const hasF = !!(state.hubFacets && state.hubFacets.sources);
 
-    // section strip (الكل + every section of this kind + رمضان for series)
+    // section picker: a compact native <select> so every category (all of them,
+    // not a long horizontal strip) is reachable on phone and desktop.
     const secs = hubSections(kind);
-    const secH = [`<button type="button" class="fchip ${(!b.cat && !b.ramadan) ? 'on' : ''}" data-hub-cat="">الكل</button>`];
-    secs.forEach((s) => {
-      const isRam = s.id === '__ramadan__';
-      const on = isRam ? (b.ramadan && !b.cat) : (b.cat === s.id);
-      const tag = (!isRam && s.source && !String(s.label).includes(srcLabel(s.source))) ? `<em>${esc(srcLabel(s.source))}</em>` : '';
-      secH.push(`<button type="button" class="fchip ${isRam ? 'ram' : ''} ${on ? 'on' : ''}" data-hub-cat="${esc(s.id)}">${isRam ? 'رمضان' : esc(s.label)}${tag}</button>`);
-    });
+    const curSec = b.ramadan && !b.cat ? '__ramadan__' : (b.cat || '');
+    const optFor = (val, label, on) =>
+      `<option value="${esc(val)}" ${on ? 'selected' : ''}>${esc(label)}</option>`;
+    const secH = [`<label class="sec-pick" for="hub-sec">
+        <span class="sec-pick-l">القسم</span>
+        <select id="hub-sec" aria-label="اختر القسم">
+          ${optFor('', 'كل الأقسام', !curSec)}
+          ${secs.map((s) => {
+            const isRam = s.id === '__ramadan__';
+            const tag = (!isRam && s.source && !String(s.label).includes(srcLabel(s.source))) ? ' · ' + srcLabel(s.source) : '';
+            const cnt = (s.count != null && s.count > 0) ? ` (${fmtN(s.count)})` : '';
+            return optFor(s.id, (isRam ? 'رمضان' : s.label) + tag + cnt, curSec === s.id);
+          }).join('')}
+        </select>
+        <i class="caret"></i>
+      </label>`];
     const elSec = $('#hub-sections');
     if (elSec) elSec.innerHTML = secH.join('');
 
@@ -812,6 +829,10 @@
   function wireHubBar() {
     const bar = $('#hub-bar');
     if (!bar) return;
+    bar.onchange = (e) => {
+      const sel = e.target.closest && e.target.closest('#hub-sec');
+      if (sel) { applyBrowse({ cat: sel.value }); }
+    };
     bar.onclick = (e) => {
       const opt = e.target.closest('.fopt');
       if (opt) { applyBrowse({ [opt.dataset.drop]: opt.dataset.val }); return; }
@@ -980,7 +1001,10 @@
         state.hubTotal = Number(d.total || 0);
         paintHubFilters();
         const hc = $('#hub-count');
-        if (hc) hc.innerHTML = `<b>${fmtN(state.hubTotal)}</b><span>نتيجة</span>`;
+        if (hc) {
+          const stale = d._stale ? '<span class="hub-stale">نسخة محفوظة</span>' : '';
+          hc.innerHTML = `<b>${fmtN(state.hubTotal)}</b><span>نتيجة</span>${stale}`;
+        }
         grid.innerHTML = '';
         if (!d.items.length) {
           state.browseEnd = true;
@@ -988,12 +1012,16 @@
           return;
         }
       }
-      if (!d.items.length) { state.browseEnd = true; return; }
-      grid.insertAdjacentHTML('beforeend', d.items.map((it, i) => card(it, { i: i % 16 })).join(''));
+      if (!d.items.length) { state.browseEnd = true; const g0 = $('#grid'); if (g0) g0.classList.remove('stale'); return; }
+      const grid2 = $('#grid');
+      if (grid2) {
+        grid2.classList.toggle('stale', !!d._stale);
+        grid2.insertAdjacentHTML('beforeend', d.items.map((it, i) => card(it, { i: i % 16 })).join(''));
+      }
       remember(d.items);
-      hydrateImages(grid);
-      hydrateWarm(grid);
-      hydrateReveal(grid);
+      hydrateImages(grid2);
+      hydrateWarm(grid2);
+      hydrateReveal(grid2);
       state.browsePage = page + 1;
       state.browseEnd = !d.has_more;
     } catch (e) {
@@ -1248,6 +1276,7 @@
     }
     const cardEl = e.target.closest('.card[data-id]');
     if (!cardEl) return;
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button === 1) return;
     const id = cardEl.dataset.id;
     const item = state.items.get(id);
     const playHit = !!e.target.closest('.card-play') || !!e.target.closest('.card-hover');
@@ -1265,6 +1294,21 @@
     } else {
       location.hash = '#/item/' + encodeURIComponent(item.id);
     }
+  });
+
+  // Dragging a card into the tab strip opens a real URL (works in Chrome/Edge).
+  document.addEventListener('dragstart', (e) => {
+    const cardEl = e.target.closest ? e.target.closest('.card[data-id]') : null;
+    if (!cardEl) return;
+    const id = cardEl.dataset.id;
+    const item = state.items.get(id);
+    const url = itemUrl(id);
+    try {
+      e.dataTransfer.effectAllowed = 'copyLink';
+      e.dataTransfer.setData('text/uri-list', url);
+      e.dataTransfer.setData('text/plain', url);
+      if (item && item.title) e.dataTransfer.setData('text/html', `<a href="${url}">${esc(item.title)}</a>`);
+    } catch (err) {}
   });
 
   /* ------------------------------------------- right-click card/detail menu */
@@ -1357,6 +1401,14 @@
     else if (head === 'movies') { setNav('movies'); renderBrowse('movie', seq); }
     else if (head === 'continue') { setNav('continue'); renderContinue(seq); }
     else if (head === 'search') { setNav(''); renderSearch((params.get('q') || '').trim(), seq); }
+    else if (head === 'watch' && parts[1]) {
+      const wid = decodeURIComponent(parts[1]);
+      const wep = parts[2] ? decodeURIComponent(parts[2]) : null;
+      const wit = state.items.get(wid) || null;
+      Player.open({ itemId: wid, epId: wep, item: wit });
+      setNav('');
+      return;
+    }
     else if (head === 'item' && parts[1]) { setNav(''); renderDetail(decodeURIComponent(parts[1]), seq); }
     else { setNav('home'); renderHome(seq); }
 
@@ -1370,6 +1422,10 @@
   }
 
   window.addEventListener('hashchange', route);
+  window.addEventListener('popstate', () => {
+    const h = location.hash.replace(/^#\/?/, '');
+    if (h.startsWith('watch/') && Player.isOpen()) { Player.close(true); }
+  });
 
   /* --------------------------------------------------------------- topbar */
   let lastScroll = 0, scrollTick = false;
@@ -1606,42 +1662,59 @@
     const raw = (v && v.apk) || '/gensh.apk';
     try { return new URL(raw, appBase()).href; } catch (e) { return raw; }
   }
+  // Compact, non-configurable update state for native. Version code comes from
+  // the installed package, so a 1.5 APK always gets the 1.6 prompt exactly once
+  // its update lands, and a 1.6 APK clears any gate left behind by an earlier build.
+  function nativeVer() {
+    try { return (window.Android && typeof Android.appVersion === 'function') ? (Number(Android.appVersion()) || 0) : 0; }
+    catch (e) { return 0; }
+  }
+  function clearUpdateGate() {
+    pendingUpdate = null;
+    const gate = $('#update-gate');
+    if (gate) gate.classList.add('hidden');
+    const bar = $('#update-bar');
+    if (bar) bar.classList.add('hidden');
+    document.body.classList.remove('locked');
+  }
   function showUpdateGate(v) {
-    pendingUpdate = v;
+    pendingUpdate = v || {};
     const gate = $('#update-gate');
     if (!gate) return;
     const ver = $('#gate-ver'), notes = $('#gate-notes');
-    if (ver) ver.textContent = 'الإصدار ' + (v.versionName || v.versionCode || '');
-    if (notes) notes.textContent = v.notes || 'نزّل الإصدار الجديد عشان تكمّل بشكل أحسن.';
+    if (ver) ver.textContent = v.versionName ? ('الإصدار ' + v.versionName) : '';
+    // one short message only; long release notes belong in the store/release page
+    if (notes) notes.textContent = v.message || 'نزّل الإصدار الجديد عشان تكمّل بشكل أحسن.';
     gate.classList.remove('hidden');
     document.body.classList.add('locked');
     const bar = $('#update-bar');
     if (bar) bar.classList.add('hidden');
+    const st = $('#gate-state'), pr = $('#gate-progress');
+    if (pr) { pr.hidden = true; pr.classList.add('hidden'); }
+    if (st) st.textContent = '';
   }
   async function checkAppUpdate(first) {
     try {
-      let cur = 0;
-      try {
-        if (window.Android && typeof Android.appVersion === 'function') cur = Number(Android.appVersion()) || 0;
-      } catch (e) {}
+      const cur = nativeVer();
       if (!cur) return; // plain web: nothing to force, the site is always current
       const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-      const to = ctl ? setTimeout(() => ctl.abort(), 5000) : 0;
+      const to = ctl ? setTimeout(() => ctl.abort(), 6000) : 0;
       let r;
       try {
         r = await fetch(appBase() + 'version.json?_=' + Date.now(), { cache: 'no-store', signal: ctl ? ctl.signal : undefined });
       } finally { if (to) clearTimeout(to); }
       if (!r.ok) return;
       const v = await r.json();
-      if (!v || !v.versionCode || Number(v.versionCode) <= cur) return;
-      // newer APK published: the full-screen update gate is the first thing on app open,
-      // and stays until the update is downloaded + installed (forced update).
+      if (!v || !v.versionCode) return;
+      if (Number(v.versionCode) <= cur) { clearUpdateGate(); return; }
+      // newer APK published: the full-screen gate stays until the new build is installed
       showUpdateGate(v);
       if (first) {
-        try { if (window.Android && typeof Android.notify === 'function') Android.notify('تحديث Gensh', 'إصدار جديد ' + (v.versionName || '') + ' متاح للتحميل'); } catch (e) {}
+        try { if (window.Android && typeof Android.notify === 'function') Android.notify('تحديث Gensh', 'إصدار ' + (v.versionName || '') + ' جاهز للتحميل'); } catch (e) {}
       }
-    } catch (e) {}
+    } catch (e) { if (first && nativeVer() > 0) { /* offline: keep any visible gate as is */ } }
   }
+  window.__checkAppUpdate = () => checkAppUpdate(true);
   function downloadUpdate() {
     const v = pendingUpdate || {};
     const url = updateUrl(v);

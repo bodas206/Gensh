@@ -362,6 +362,30 @@ const Player = (() => {
     return false;
   }
 
+  /* ------------------------------------------------------- lazy vendors */
+  // Artplayer and hls.js are only needed when a stream actually mounts, so they
+  // are injected on demand instead of blocking first paint of the shell.
+  let artReady = null, hlsReady = null;
+  function loadVendor(fromSrc, globalName, key) {
+    if (window[globalName]) return Promise.resolve(true);
+    if (key === 'art' && artReady) return artReady;
+    if (key === 'hls' && hlsReady) return hlsReady;
+    const p = new Promise((resolve) => {
+      const s = document.createElement('script');
+      s.src = fromSrc;
+      s.async = true;
+      s.onload = () => resolve(!!window[globalName]);
+      s.onerror = () => resolve(false);
+      document.head.appendChild(s);
+      setTimeout(() => resolve(!!window[globalName]), 9000);
+    });
+    if (key === 'art') artReady = p;
+    if (key === 'hls') hlsReady = p;
+    return p;
+  }
+  function ensureArt() { return loadVendor('/vendor/artplayer.js', 'Artplayer', 'art'); }
+  function ensureHls() { return loadVendor('/vendor/hls.min.js', 'Hls', 'hls'); }
+
   /* ---------------------------------------------------------------- hls */
   function m3u8(video, url, instance) {
     if (window.Hls && Hls.isSupported()) {
@@ -393,6 +417,17 @@ const Player = (() => {
         }
       });
       instance.on('destroy', () => { try { h.destroy(); } catch (e) {} hls = null; });
+    } else if (!window.Hls) {
+      // lazy vendor: load hls.js the first time an HLS stream mounts in Chromium.
+      // Defer one tick so Artplayer finishes assigning `.hls` to the instance.
+      setTimeout(() => ensureHls().then((ok) => {
+        if (!ok) {
+          if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = url;
+          else onStreamError();
+          return;
+        }
+        if (data && data.raw_kind === 'hls' && !(instance.hls && instance.hls.media)) m3u8(video, url, instance);
+      }), 0);
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = url;
     } else {
@@ -444,6 +479,14 @@ const Player = (() => {
   function mount() {
     destroyArt();
     clearError();
+    if (!window.Artplayer) {
+      ensureArt().then((ok) => {
+        if (!ok) { fail(); return; }
+        if (!data) return;
+        mount();
+      });
+      return;
+    }
     const type = data.raw_kind === 'hls' ? 'm3u8' : 'mp4';
     art = new Artplayer({
       container: playerEl,
@@ -707,12 +750,21 @@ const Player = (() => {
     } catch (e) {}
   }
 
+  let sourceUrl = '';   // exact /api/play URL while a watch overlay is open
+
   function open({ itemId, epId, item }) {
     if (!itemId) return;
     if (wrap.classList.contains('hidden')) {
       wrap.classList.remove('hidden');
       wrap.setAttribute('aria-hidden', 'false');
       document.body.classList.add('locked');
+      // keep the watch url in history so refreshing or middle-clicking the
+      // address reopens the exact same item/episode
+      try {
+        sourceUrl = location.origin + location.pathname + location.hash;
+        const h = '#/watch/' + encodeURIComponent(itemId) + (epId ? '/' + encodeURIComponent(epId) : '');
+        if (location.hash !== h) history.pushState({ genshWatch: 1, back: sourceUrl }, '', h);
+      } catch (e) {}
     }
     currentItem = itemId;
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = 0; }
@@ -741,7 +793,7 @@ const Player = (() => {
     load(epId);
   }
 
-  function close() {
+  function close(silentHistory) {
     openToken++;
     stopAlive();
     save(true);
@@ -758,6 +810,17 @@ const Player = (() => {
     seasonsEl.innerHTML = '';
     document.title = 'Gensh';
     nativePlaying(false);
+    if (!silentHistory && sourceUrl) {
+      const back = sourceUrl;
+      sourceUrl = '';
+      try {
+        if (history.state && history.state.genshWatch) history.back();
+        else history.replaceState(null, '', back);
+      } catch (e) {}
+      return true;
+    }
+    sourceUrl = '';
+    return false;
   }
 
   function toggleFullscreen() {
@@ -775,7 +838,7 @@ const Player = (() => {
   }
 
   /* -------------------------------------------------------------- wiring */
-  document.getElementById('watch-back').onclick = close;
+  document.getElementById('watch-back').onclick = () => { close(); };
   document.getElementById('player-retry').onclick = () => {
     if (currentItem) load(data && data.episode ? data.episode.id : null, true);
   };

@@ -357,6 +357,10 @@ class _CloudCatalog:
             return iid in self.cats.get(cat, ())
         return True
 
+    # Platforms that still exist publicly. Rows from retired platforms (shofha)
+    # remain in the cloud shard but never surface in browse, facets or search.
+    ACTIVE_SOURCES = ("ddr", "akwam", "laroza", "myseed")
+
     def _base_query(self, kind=None, source=None, cat=None, q=None, year=None,
                     genre=None, ramadan=False, ramadan_year=None, include_hidden=False):
         self.load()
@@ -384,6 +388,8 @@ class _CloudCatalog:
                 continue
             if source and d.get("source") != source:
                 continue
+            if source not in self.ACTIVE_SOURCES and d.get("source") not in self.ACTIVE_SOURCES:
+                continue  # retired platforms never surface publicly
             if cat and cat not in self.cats.get(cat, ()):  # already ensured
                 continue
             if year and str(d.get("year") or "") != str(year):
@@ -424,16 +430,27 @@ class _CloudCatalog:
     def browse(self, kind=None, source=None, cat=None, q=None, year=None, genre=None,
                ramadan=False, ramadan_year=None, sort="new", limit=60, offset=0,
                include_hidden=False):
+        # Retired platforms (shofha) stay in the cloud shard but never surface
+        # publicly: resolve to an active platform or nothing, even for an
+        # explicit ?source=shofha from a stale link.
+        act = self.ACTIVE_SOURCES
+        if source and source not in act:
+            return [], 0
         ids = self._base_query(kind=kind, source=source, cat=cat, q=q, year=year,
                                genre=genre, ramadan=ramadan, ramadan_year=ramadan_year,
                                include_hidden=include_hidden)
+        ids = [i for i in ids if self.items[i].get("source") in act]
         ids = self._sorted(ids, sort)
         return [self.items[i] for i in ids[offset:offset + limit]], len(ids)
 
     def facets(self, kind=None, source=None, cat=None, q=None, ramadan=False,
-               year=None, genre=None):
-        ids = set(self._base_query(kind=kind, source=source, cat=cat, q=q,
-                                   ramadan=ramadan))
+               year=None, genre=None, include_hidden=False):
+        # facet counts always honour the active-source filter (include_hidden
+        # is kept as an accepted kwarg for older callers)
+        _act = self.ACTIVE_SOURCES
+        ids = {i for i in self._base_query(kind=kind, source=source, cat=cat, q=q,
+                                           ramadan=ramadan)
+               if source or self.items[i].get("source") in _act}
         if year:
             ids &= set(self._base_query(year=year))
         if genre:
@@ -1203,6 +1220,10 @@ _RAMADAN_DATED_IDS = ("(SELECT item_id FROM cats WHERE " + _RAMADAN_CAT_WHERE +
 def browse(kind=None, source=None, cat=None, q=None, year=None, genre=None, ramadan=False,
            ramadan_year=None, sort="new", limit=60, offset=0, include_hidden=False):
     """Filtered catalogue page + total count (movies/series hubs)."""
+    # Accepted sources are active platforms only; retired platforms (shofha)
+    # stay in the data files but never surface in public browse.
+    if source and source not in _CloudCatalog.ACTIVE_SOURCES:
+        return [], 0
     if is_cloud():
         return cloud().browse(kind=kind, source=source, cat=cat, q=q, year=year,
                               genre=genre, ramadan=ramadan, ramadan_year=ramadan_year,
@@ -1235,6 +1256,9 @@ def browse_ids(kind=None, source=None, cat=None, q=None, year=None, genre=None,
 def _filters(kind=None, source=None, cat=None, q=None, year=None, genre=None,
              ramadan=False, ramadan_year=None, include_hidden=False):
     where, args = [], []
+    # Retired platforms (shofha) never surface in public search, browse or
+    # facet counts; explicit requests for one are refused by the callers.
+    where.append("i.source IN ('ddr','akwam','laroza','myseed')")
     if cat:
         where.append("i.id IN (SELECT item_id FROM cats WHERE cat=?)")
         args.append(cat)
@@ -1272,8 +1296,12 @@ def _filters(kind=None, source=None, cat=None, q=None, year=None, genre=None,
 def facets(kind=None, source=None, cat=None, q=None, ramadan=False, year=None, genre=None):
     """Facet counts for the hub filter bars."""
     if is_cloud():
-        return cloud().facets(kind=kind, source=source, cat=cat, q=q, ramadan=ramadan,
-                              year=year, genre=genre)
+        f = cloud().facets(kind=kind, source=source, cat=cat, q=q, ramadan=ramadan,
+                           year=year, genre=genre)
+        if f is not None:
+            f["sources"] = {k: v for k, v in (f.get("sources") or {}).items()
+                            if source or k in _CloudCatalog.ACTIVE_SOURCES}
+            return f
     where, args = _filters(kind=kind, source=source, cat=cat, q=q, ramadan=ramadan)
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
     with _lock:
@@ -1405,6 +1433,8 @@ def count_new(since):
 def count(kind=None, source=None):
     if is_cloud():
         return cloud().counts(kind=kind, source=source)
+    if source and source not in _CloudCatalog.ACTIVE_SOURCES:
+        return 0  # retired platforms never count publicly
     sql = "SELECT COUNT(*) n FROM items WHERE canonical=1 AND COALESCE(hidden,0)=0"
     args = []
     if kind:
@@ -1413,6 +1443,8 @@ def count(kind=None, source=None):
     if source:
         sql += " AND source=?"
         args.append(source)
+    else:
+        sql += " AND source IN ('ddr','akwam','laroza','myseed')"
     with _lock:
         r = _local_conn().execute(sql, args).fetchone()
     return int(r["n"])
