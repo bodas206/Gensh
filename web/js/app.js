@@ -123,16 +123,29 @@
     } catch (e) { /* ignore */ }
     return list;
   }
-  // Once a card's artwork has loaded, let the frame take the image's own shape
-  // (wide thumbs become 16:9 banners, posters stay 2:3) so the whole picture
-  // shows without letterbox holes.
+  // Reflect the loaded artwork's own aspect ratio on the card. Wide artwork
+  // gets a 16:9 frame, posters a 2:3 frame: no cropping, no empty bands, and
+  // cards in a row size themselves to the picture they actually show.
   function shapeMedia(img) {
-    const media = img.closest && img.closest('.card-media, .ep-thumb');
-    if (!media || !img.naturalWidth) return;
-    const ratio = img.naturalWidth / img.naturalHeight;
-    const wide = ratio > 1.12;
-    if (media.classList.contains('media-wide') !== wide) media.classList.toggle('media-wide', wide);
-    // 2:3 frame: a 5:4 poster still fills edge to edge; only extreme shapes letterbox
+    const media = img.closest && img.closest('.card-media');
+    if (!media || !img.naturalWidth || !img.naturalHeight) return;
+    const w = img.naturalWidth, h = img.naturalHeight;
+    let ratio = Math.max(0.6, Math.min(1.9, w / h));
+    ratio = Math.round(ratio * 10) / 10;
+    const key = String(ratio);
+    if (media.dataset.ratio !== key) {
+      media.dataset.ratio = key;
+      media.style.setProperty('--ar', String(ratio));
+      // the card takes the width its picture needs at the shared row height
+      const rowH = media.closest('.grid') ? 250 : (media.closest('.scroller') && media.closest('.card.wide') ? 164 : 172);
+      const cardEl = media.closest('.card');
+      if (cardEl) {
+        const maxW = cardEl.classList.contains('wide') ? 460 : 340;
+        const minW = cardEl.classList.contains('wide') ? 180 : 110;
+        cardEl.style.width = Math.round(Math.max(minW, Math.min(maxW, ratio * rowH))) + 'px';
+      }
+    }
+    media.classList.toggle('media-wide', ratio > 1.12);
     media.classList.toggle('media-contain', ratio < 0.62);
   }
   function armImg(img) {
@@ -189,7 +202,8 @@
   }
 
   /* --------------------------------------------------------------- 3D tilt */
-  const finePointer = !window.matchMedia || window.matchMedia('(hover:hover) and (pointer:fine)').matches;
+  const finePointer = !window.matchMedia || (window.matchMedia('(hover:hover) and (pointer:fine)').matches &&
+    !window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   let tiltEl = null, tiltRAF = 0, tiltX = 0, tiltY = 0;
   if (finePointer) document.addEventListener('pointermove', (e) => {
     const card = e.target.closest ? e.target.closest('.card') : null;

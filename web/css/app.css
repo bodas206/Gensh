@@ -334,18 +334,18 @@ html,body,body *{font-family:var(--font) !important}
   will-change:transform;
 }
 .card-media{
-  position:relative;display:block;aspect-ratio:2/3;border-radius:14px;overflow:hidden;
-  background:linear-gradient(160deg,#151022,#0b0814);
-  border:1px solid rgba(255,255,255,.06);
-  box-shadow:0 10px 26px rgba(0,0,0,.45);
-  transition:box-shadow .4s var(--ease), border-color .4s var(--ease);
+  position:relative;display:block;aspect-ratio:var(--ar,2/3);border-radius:14px;overflow:hidden;
+  background:linear-gradient(160deg,#0c2620,#05100d);
+  border:1px solid rgba(110,231,183,.10);
+  box-shadow:0 10px 26px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.06);
+  transition:box-shadow .4s var(--ease), border-color .4s var(--ease), aspect-ratio .35s var(--ease-out);
 }
-/* artwork arrives in several shapes (2:3 posters, 16:9 thumbs, banners):
-   fit the whole image inside the card instead of cropping the sides */
+/* the frame is set from the artwork's own ratio (--ar, written by shapeMedia):
+   the image always fills its box edge to edge, never cropped, never banded */
 .card-media img{
   position:absolute;inset:0;
-  width:100%;height:100%;object-fit:contain;
-  background:linear-gradient(160deg,#1a1430,#0c0916);
+  width:100%;height:100%;object-fit:cover;object-position:center;
+  background:linear-gradient(160deg,#0c2620,#05100d);
   opacity:0;transition:opacity .45s var(--ease), transform .6s var(--ease-out);
 }
 .card-media img.loaded{opacity:1}
@@ -740,6 +740,11 @@ html,body,body *{font-family:var(--font) !important}
   .hero{min-height:62vh;padding-bottom:40px}
   .card{width:142px}
   .card.wide{width:250px}
+  /* on narrow screens the artwork-measured width is clamped by the layout instead */
+  .grid .card{width:auto!important;max-width:none}
+  .scroller .card{width:auto!important;flex:none}
+  .card-media{max-width:100%}
+  .grid .card-media{aspect-ratio:var(--ar,2/3)}
   ::-webkit-scrollbar{width:0;height:0;display:none}
   .detail-poster{width:132px}
   .detail-content{gap:18px}
@@ -965,8 +970,30 @@ html,body,body *{font-family:var(--font) !important}
   background:rgba(255,197,66,.12);color:#ffd479;border:1px solid rgba(255,197,66,.22);
 }
 .grid.stale{opacity:.96}
-.card-media img.art-fail{object-fit:contain;background:#241a3c}
+.card-media img.art-fail{object-fit:contain;background:linear-gradient(160deg,#0c2620,#05100d)}
 
+/* ---------- mint 3D finish ---------- */
+body{
+  background:
+    radial-gradient(70% 50% at 12% 0%, rgba(61,225,255,.09), transparent 60%),
+    radial-gradient(70% 55% at 88% 4%, rgba(255,61,127,.10), transparent 62%),
+    radial-gradient(55% 40% at 50% 100%, rgba(52,211,153,.10), transparent 65%),
+    linear-gradient(180deg,#0d1f1a 0,#081411 calc(var(--sat,0px) + 130px),var(--bg) calc(var(--sat,0px) + 320px)) no-repeat var(--bg);
+}
+.card-media::after{
+  content:'';position:absolute;inset:0;z-index:1;pointer-events:none;border-radius:inherit;
+  background:linear-gradient(180deg, rgba(6,18,15,0) 55%, rgba(4,12,10,.55) 100%);
+  opacity:.85;transition:opacity .35s var(--ease);
+}
+.card:hover .card-media::after{opacity:.35}
+.card-badge{background:rgba(5,18,14,.72);border-color:rgba(110,231,183,.22);color:#d9fff0}
+.card-rate{background:rgba(5,18,14,.72);border-color:rgba(110,231,183,.18)}
+.card-play{box-shadow:0 8px 24px rgba(255,61,127,.45), 0 0 0 4px rgba(110,231,183,.14)}
+.card:hover .card-media{border-color:rgba(110,231,183,.32)}
+.card-sub i{background:#2f5c4e}
+.card:focus-visible .card-media{border-color:rgba(110,231,183,.6);box-shadow:0 0 0 3px rgba(52,211,153,.22)}
 @media (prefers-reduced-motion:reduce){
   *{animation-duration:.001ms!important;transition-duration:.001ms!important}
+  .card-inner{transform:none!important}
+  .card-media{transition:none}
 }

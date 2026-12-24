@@ -392,15 +392,19 @@ class _CloudCatalog:
                 continue
             if cat and iid not in self.cats.get(cat, ()):
                 continue
-            if year and str(d.get("year") or "") != str(year):
-                continue
+            if ramadan:
+                # a Ramadan year tab: accept the Ramadan category slugs
+                # (Ramdan-Series-2026, ramadan-2025…), the production year
+                # and the row's own tags — whichever the catalog carries
+                if not self._is_ramadan(d, ramadan_year):
+                    continue
+            if year and not (ramadan and ramadan_year is not None):
+                if str(d.get("year") or "") != str(year):
+                    continue
             if genre and genre not in (d.get("genres") or ""):
                 continue
             if ql and ql not in ((d.get("title") or "") + " " + (d.get("base_title") or "")).lower():
                 continue
-            if ramadan:
-                if not self._is_ramadan(d, ramadan_year):
-                    continue
             out.append(iid)
         return out
 
@@ -449,7 +453,13 @@ class _CloudCatalog:
             source = None
         if source and source not in act:
             return [], 0
-        ids = self._base_query(kind=kind, source=source, cat=cat, q=q, year=year,
+        # A Ramadan year bucket (tab click) must not also apply `year` as a
+        # production-year filter: the bucket already resolves via the
+        # category slug, the same way _is_ramadan() does.
+        if ramadan_year is None and ramadan and year and str(year).isdigit():
+            ramadan_year = year
+        _byear = None if (ramadan and ramadan_year is not None) else year
+        ids = self._base_query(kind=kind, source=source, cat=cat, q=q, year=_byear,
                                genre=genre, ramadan=ramadan, ramadan_year=ramadan_year,
                                include_hidden=include_hidden)
         ids = [i for i in ids if self.items[i].get("source") in act]
@@ -468,8 +478,14 @@ class _CloudCatalog:
             ids = set(self._base_query(kind=kind, source=source, cat=cat, q=q,
                                        ramadan=True, genre=None))
         else:
+            # when a Ramadan year is selected (ramadan_year), `year` must not
+            # be applied as a production-year filter: the bucket already
+            # resolves through the category slug, the same way browse() does
+            _ry = ramadan_year or (year if ramadan else None)
             ids = set(self._base_query(kind=kind, source=source, cat=cat, q=q,
-                                       ramadan=ramadan, year=year, genre=genre))
+                                       ramadan=ramadan,
+                                       year=None if (ramadan and _ry is not None) else year,
+                                       genre=genre, ramadan_year=_ry))
         ids = {i for i in ids if self.items[i].get("source") in _act}
         years, ysrcs, genres, sources, kinds = {}, {}, {}, {}, {}
         for iid in ids:
@@ -480,7 +496,9 @@ class _CloudCatalog:
             if ramadan:
                 # per-year tabs, same logic as ramadan_years() but scoped to
                 # the current kind/source/query. The category slug wins;
-                # rows without one fall back to the production year + text.
+                # rows without one count for their production year (the same
+                # fallback _is_ramadan() uses) so the tab counts add up to the
+                # unfiltered Ramadan total.
                 yy = None
                 for c in self._ramadan_cats_of(iid):
                     m = re.search(r"(20\d\d)", c)
@@ -489,8 +507,7 @@ class _CloudCatalog:
                         break
                 if yy is None:
                     ty = str(d.get("year") or "")
-                    if ty.isdigit() and RAMADAN_MIN_YEAR <= int(ty) <= RAMADAN_MAX_YEAR and any(
-                            ("رمضان" in (d.get(k) or "")) for k in ("title", "genres", "base_title")):
+                    if ty.isdigit() and RAMADAN_MIN_YEAR <= int(ty) <= RAMADAN_MAX_YEAR:
                         yy = int(ty)
                 if yy is not None:
                     ysrcs.setdefault(yy, set()).add(iid)
@@ -502,6 +519,17 @@ class _CloudCatalog:
                     genres[g] = genres.get(g, 0) + 1
         if tab_mode:
             years = {str(k): len(v) for k, v in ysrcs.items()}
+            # tab counts must match what browse(ramadan_year=...) returns:
+            # derive each bucket from the same _is_ramadan() rule (slug year
+            # for slugged rows, production year for untagged rows).
+            tab_years = {}
+            for y_k in list(years):
+                tb = set(self._base_query(kind=kind, source=source, cat=cat, q=q,
+                                          ramadan=True, ramadan_year=y_k))
+                tb = {i for i in tb if self.items[i].get("source") in _act}
+                if tb:
+                    tab_years[y_k] = len(tb)
+            years = tab_years
         years = {y: n for y, n in years.items()
                  if y.isdigit() and 1900 <= int(y) <= 2100}
         return {"years": years, "genres": genres, "sources": sources, "kinds": kinds}
@@ -1349,23 +1377,43 @@ def _filters(kind=None, source=None, cat=None, q=None, year=None, genre=None,
     return where, args
 
 
-def facets(kind=None, source=None, cat=None, q=None, ramadan=False, year=None, genre=None):
+def facets(kind=None, source=None, cat=None, q=None, ramadan=False, year=None, genre=None,
+           ramadan_year=None):
     """Facet counts for the hub filter bars."""
     if is_cloud():
         f = cloud().facets(kind=kind, source=source, cat=cat, q=q, ramadan=ramadan,
-                           year=year, genre=genre)
+                           year=year, genre=genre, ramadan_year=ramadan_year)
         if f is not None:
+            if ramadan and (ramadan_year or year):
+                # `sources` for a Ramadan year bucket must count the same rows
+                # browse() returns: the CloudCatalog facet keeps the production
+                # year on the year bucket while browse() resolves it via the
+                # category slug, so recount here from the browsing pool.
+                act = _CloudCatalog.ACTIVE_SOURCES
+                ids = set(cloud()._base_query(kind=kind, source=source, cat=cat, q=q, year=None,
+                                              genre=genre, ramadan=True,
+                                              ramadan_year=str(ramadan_year or year)))
+                srcs = {}
+                for iid in ids:
+                    d = cloud().items.get(iid) or {}
+                    if d.get("source") in act:
+                        srcs[d["source"]] = srcs.get(d["source"], 0) + 1
+                f["sources"] = srcs
             f["sources"] = {k: v for k, v in (f.get("sources") or {}).items()
                             if source or k in _CloudCatalog.ACTIVE_SOURCES}
             return f
-    where, args = _filters(kind=kind, source=source, cat=cat, q=q, ramadan=ramadan,
-                           year=None, genre=None)
+    if ramadan and year and not ramadan_year and str(year).isdigit():
+        ramadan_year = year
+    where, args = _filters(kind=kind, source=source, cat=cat, q=q,
+                           year=None if ramadan else year, genre=None,
+                           ramadan=ramadan, ramadan_year=ramadan_year)
     ram_tabs = ramadan and not (year or genre)
     if year and not ramadan:
         where.append("i.year=?")
         args.append(str(year))
-    elif year:
-        # year picked inside Ramadan counts with the category-slug year logic
+    elif year and ramadan and ramadan_year is None:
+        # year picked inside Ramadan without an explicit ramadan_year:
+        # count with the category-slug year logic
         where.append("(i.id IN (SELECT cs.item_id FROM cats cs WHERE (" + _ramadan_cats_sql("cs") +
                      ") AND cs.cat LIKE ?) OR (i.year=? AND (i.genres LIKE ? OR i.title LIKE ? "
                      "OR i.base_title LIKE ?)))")

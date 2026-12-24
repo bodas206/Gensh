@@ -276,6 +276,14 @@ def api_browse():
     year = (request.args.get("year") or "").strip() or None
     genre = (request.args.get("genre") or "").strip() or None
     ramadan = request.args.get("ramadan") in ("1", "true", "yes")
+    ramadan_year = (request.args.get("ramadan_year") or "").strip()
+    if ramadan and ramadan_year.isdigit() and year and str(year) != ramadan_year:
+        # Ramadan years live in the category slugs, not in the production
+        # year column: a tab click carries the bucket year, never a second
+        # conflicting production-year filter.
+        year = None
+    if ramadan and year and not ramadan_year:
+        ramadan_year = year
     sort = request.args.get("sort") or "new"
     page = max(1, util.to_int(request.args.get("page"), 1))
     limit = min(60, max(10, util.to_int(request.args.get("limit"), 40)))
@@ -287,14 +295,15 @@ def api_browse():
             out["facets"] = {"years": [], "genres": [], "sources": {}, "kinds": {}}
         return jsonify(out)
     items, total = db.browse(kind=kind, source=source, cat=cat, q=q, year=year,
-                             genre=genre, ramadan=ramadan, sort=sort, limit=limit,
+                             genre=genre, ramadan=ramadan, ramadan_year=(ramadan_year or None),
+                             sort=sort, limit=limit,
                              offset=(page - 1) * limit)
     out = {"items": [ser(i) for i in items], "page": page, "kind": kind,
            "total": total, "has_more": page * limit < total,
            "source": source or "all", "ramadan": ramadan}
     if request.args.get("facets") in ("1", "true", "yes"):
         fac = db.facets(kind=kind, source=source, cat=cat, q=q, ramadan=ramadan,
-                        year=year, genre=genre)
+                        year=year, genre=genre, ramadan_year=(ramadan_year or None))
         if not source:
             fac["sources"] = {k: v for k, v in (fac.get("sources") or {}).items()
                               if k in catalog.ENABLED_SOURCES}
