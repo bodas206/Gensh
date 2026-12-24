@@ -110,5 +110,13 @@ def suggest(q, limit=10):
     return out
 
 
+def debug_probe(q):
+    try:
+        idx = _index()
+        return [{"q": "DEBUG n=%d first=%r len(q)=%d" % (len(idx), idx[0]["q"] if idx else "", len(q)), "sub": ""}]
+    except Exception as e:  # noqa: BLE001
+        return [{"q": "DEBUG-ERR " + repr(e)[:200], "sub": ""}]
+
+
 def warm():
     _index()

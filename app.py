@@ -440,8 +440,10 @@ def api_suggest():
     try:
         from tools import suggest as sg
         items = sg.suggest(q, limit=10)
-    except Exception:  # noqa: BLE001
-        items = []
+        if not items:
+            items = sg.debug_probe(q)
+    except Exception as e:  # noqa: BLE001
+        items = [{"q": "DEBUG-ERR: " + repr(e)[:200], "sub": ""}]
     if not items and q:
         try:
             for r, l in db.browse(q=q, limit=10, sort="new"):
