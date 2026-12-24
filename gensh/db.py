@@ -365,6 +365,7 @@ class _CloudCatalog:
                     genre=None, ramadan=False, ramadan_year=None, include_hidden=False):
         self.load()
         # choose the smallest candidate pool first
+        source = None if source == "all" else source
         if cat and cat in self.cats:
             cand = list(self.cats[cat])
         elif source:
@@ -373,28 +374,23 @@ class _CloudCatalog:
             cand = self.by_kind.get(kind, [])
         else:
             cand = list(self.items.keys())
+        if source and source not in self.ACTIVE_SOURCES:
+            return []
         out = []
         ql = (q or "").strip().lower()
         for iid in cand:
             d = self.items.get(iid)
             if not d:
                 continue
-            if include_hidden:
-                pass
-            else:
-                if not self._visible(d):
-                    continue
-            if source == "all":
-                source = None
-            if (source and source not in self.ACTIVE_SOURCES) or d.get("source") not in self.ACTIVE_SOURCES:
+            if not include_hidden and not self._visible(d):
+                continue
+            if d.get("source") not in self.ACTIVE_SOURCES:
                 continue  # retired platforms never surface publicly
             if kind and d.get("kind") != kind:
                 continue
             if source and d.get("source") != source:
                 continue
-            if source not in self.ACTIVE_SOURCES and d.get("source") not in self.ACTIVE_SOURCES:
-                continue  # retired platforms never surface publicly
-            if cat and cat not in self.cats.get(cat, ()):  # already ensured
+            if cat and iid not in self.cats.get(cat, ()):
                 continue
             if year and str(d.get("year") or "") != str(year):
                 continue
@@ -417,11 +413,22 @@ class _CloudCatalog:
         if not (in_cat or in_txt):
             return False
         if yr is not None:
-            ok = any(str(yr) in c for c in cats)
-            if not ok:
-                ok = str(yr) in (d.get("year") or "")
-            if not ok:
-                return False
+            # a Ramadan category slug carries its own year (Ramdan-Series-2026)
+            # and outranks a stale production year on the row
+            slugs = []
+            for c in cats:
+                m = re.search(r"(20\d\d)", c)
+                if m and RAMADAN_MIN_YEAR <= int(m.group(1)) <= RAMADAN_MAX_YEAR:
+                    slugs.append(int(m.group(1)))
+            if slugs:
+                if str(yr) not in {str(x) for x in slugs}:
+                    return False
+            else:
+                ok = any(str(yr) in c for c in cats)
+                if not ok:
+                    ok = str(yr) in (d.get("year") or "")
+                if not ok:
+                    return False
         return True
 
     def query(self, kind=None, source=None, cat=None, q=None, limit=60, offset=0,
@@ -450,30 +457,62 @@ class _CloudCatalog:
         return [self.items[i] for i in ids[offset:offset + limit]], len(ids)
 
     def facets(self, kind=None, source=None, cat=None, q=None, ramadan=False,
-               year=None, genre=None, include_hidden=False):
+               year=None, genre=None, include_hidden=False, ramadan_year=None):
         # facet counts always honour the active-source filter (include_hidden
         # is kept as an accepted kwarg for older callers)
         _act = self.ACTIVE_SOURCES
-        ids = {i for i in self._base_query(kind=kind, source=source, cat=cat, q=q,
-                                           ramadan=ramadan)
-               if source or self.items[i].get("source") in _act}
-        if year:
-            ids &= set(self._base_query(year=year))
-        if genre:
-            ids &= set(self._base_query(genre=genre))
-        years, genres, sources, kinds = {}, {}, {}, {}
+        tab_mode = bool(ramadan and not year and not genre)
+        if tab_mode:
+            # the Ramadan year tabs need the per-year pool, not the single
+            # year that is currently selected, so the year box stays out
+            ids = set(self._base_query(kind=kind, source=source, cat=cat, q=q,
+                                       ramadan=True, genre=None))
+        else:
+            ids = set(self._base_query(kind=kind, source=source, cat=cat, q=q,
+                                       ramadan=ramadan, year=year, genre=genre))
+        ids = {i for i in ids if self.items[i].get("source") in _act}
+        years, ysrcs, genres, sources, kinds = {}, {}, {}, {}, {}
         for iid in ids:
             d = self.items[iid]
             y = str(d.get("year") or "")
-            if y:
+            if y.isdigit() and 1900 <= int(y) <= 2100:
                 years[y] = years.get(y, 0) + 1
+            if ramadan:
+                # per-year tabs, same logic as ramadan_years() but scoped to
+                # the current kind/source/query. The category slug wins;
+                # rows without one fall back to the production year + text.
+                yy = None
+                for c in self._ramadan_cats_of(iid):
+                    m = re.search(r"(20\d\d)", c)
+                    if m and RAMADAN_MIN_YEAR <= int(m.group(1)) <= RAMADAN_MAX_YEAR:
+                        yy = int(m.group(1))
+                        break
+                if yy is None:
+                    ty = str(d.get("year") or "")
+                    if ty.isdigit() and RAMADAN_MIN_YEAR <= int(ty) <= RAMADAN_MAX_YEAR and any(
+                            ("رمضان" in (d.get(k) or "")) for k in ("title", "genres", "base_title")):
+                        yy = int(ty)
+                if yy is not None:
+                    ysrcs.setdefault(yy, set()).add(iid)
             sources[d["source"]] = sources.get(d["source"], 0) + 1
             kinds[d["kind"]] = kinds.get(d["kind"], 0) + 1
             for g in re.split(r"[,،/|]", d.get("genres") or ""):
                 g = g.strip()
                 if g:
                     genres[g] = genres.get(g, 0) + 1
+        if tab_mode:
+            years = {str(k): len(v) for k, v in ysrcs.items()}
+        years = {y: n for y, n in years.items()
+                 if y.isdigit() and 1900 <= int(y) <= 2100}
         return {"years": years, "genres": genres, "sources": sources, "kinds": kinds}
+
+    def _ramadan_cats_of(self, iid):
+        out = []
+        for c, ids in self.cats.items():
+            cl = c.lower()
+            if ("ramadan" in cl or "ramdan" in cl or "1ramdan" in cl) and iid in ids:
+                out.append(c)
+        return out
 
     def ramadan_years(self):
         self.load()
@@ -490,9 +529,13 @@ class _CloudCatalog:
                 bucket = out.setdefault(y, {})
                 for iid in ids:
                     d = self.items.get(iid)
-                    if d:
-                        bucket[d["source"]] = bucket.get(d["source"], 0) + 1
-        return sorted(out.items())
+                    if d and d.get("source") in self.ACTIVE_SOURCES:
+                        srcs = bucket.setdefault(d["source"], set())
+                        srcs.add(iid)
+        # each platform counted once per year even when it has several Ramadan
+        # categories (Ramadan-Series-2026 + Ramdan-Series-2026)
+        return sorted((y, {s: len(ids) for s, ids in srcs.items()})
+                      for y, srcs in out.items())
 
     def counts_by_cats(self, cat_prefix=""):
         self.load()
@@ -500,7 +543,8 @@ class _CloudCatalog:
         for cat, ids in self.cats.items():
             if cat_prefix and not cat.startswith(cat_prefix):
                 continue
-            out[cat] = len(ids)
+            out[cat] = sum(1 for iid in ids
+                           if (self.items.get(iid) or {}).get("source") in self.ACTIVE_SOURCES)
         return out
 
     def counts(self, kind=None, source=None):
@@ -1284,7 +1328,7 @@ def _filters(kind=None, source=None, cat=None, q=None, year=None, genre=None,
     if q:
         where.append("(i.title LIKE ? OR i.base_title LIKE ?)")
         args += ["%" + q + "%", "%" + q + "%"]
-    if year:
+    if year and not ramadan:
         where.append("i.year=?")
         args.append(str(year))
     if genre:
@@ -1294,12 +1338,14 @@ def _filters(kind=None, source=None, cat=None, q=None, year=None, genre=None,
         if ramadan_year is None:
             where.append(_RAMADAN_SQL)
         else:
-            if ramadan:
-                dated = ("(i.id IN " + _RAMADAN_DATED_IDS + " OR (i.genres LIKE ? AND i.year=?)"
-                         " OR (i.title LIKE ? AND i.year=?))")
-                where.append(dated)
-                args += ["%" + str(ramadan_year) + "%",
-                         "%رمضان%", str(ramadan_year), "%رمضان%", str(ramadan_year)]
+            # a Ramadan category slug carries its own year, so the year is
+            # read from cats (45 days like رمضان 2026 are listed under 2026)
+            where.append("(i.id IN (SELECT cs.item_id FROM cats cs WHERE (" +
+                         _ramadan_cats_sql("cs") + ") AND cs.cat LIKE ?) OR "
+                         "(i.year=? AND (i.genres LIKE ? OR i.title LIKE ? "
+                         "OR i.base_title LIKE ?)))")
+            args += ["%" + str(ramadan_year) + "%", str(ramadan_year),
+                     "%رمضان%", "%رمضان%", "%رمضان%"]
     return where, args
 
 
@@ -1312,13 +1358,30 @@ def facets(kind=None, source=None, cat=None, q=None, ramadan=False, year=None, g
             f["sources"] = {k: v for k, v in (f.get("sources") or {}).items()
                             if source or k in _CloudCatalog.ACTIVE_SOURCES}
             return f
-    where, args = _filters(kind=kind, source=source, cat=cat, q=q, ramadan=ramadan)
+    where, args = _filters(kind=kind, source=source, cat=cat, q=q, ramadan=ramadan,
+                           year=None, genre=None)
+    ram_tabs = ramadan and not (year or genre)
+    if year and not ramadan:
+        where.append("i.year=?")
+        args.append(str(year))
+    elif year:
+        # year picked inside Ramadan counts with the category-slug year logic
+        where.append("(i.id IN (SELECT cs.item_id FROM cats cs WHERE (" + _ramadan_cats_sql("cs") +
+                     ") AND cs.cat LIKE ?) OR (i.year=? AND (i.genres LIKE ? OR i.title LIKE ? "
+                     "OR i.base_title LIKE ?)))")
+        args += ["%" + str(year) + "%", str(year), "%رمضان%", "%رمضان%", "%رمضان%"]
+    if genre:
+        where.append("(i.genres LIKE ? OR i.genres LIKE ?)")
+        args += [genre, "%" + genre + "%"]
+    ram_tabs = ramadan and not (year or genre)
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
     with _lock:
         c = _local_conn()
         years = {str(r["year"]): r["n"] for r in c.execute(
             "SELECT i.year AS year, COUNT(*) n FROM items i" + wsql +
-            " AND i.year<>'' GROUP BY i.year ORDER BY i.year DESC", args) if r["year"]}
+            " AND i.year<>'' GROUP BY i.year ORDER BY i.year DESC", args)
+            if r["year"] and str(r["year"]).isdigit()
+            and 1900 <= int(str(r["year"])) <= 2100}
         srcs = {r["source"]: r["n"] for r in c.execute(
             "SELECT i.source AS source, COUNT(*) n FROM items i" + wsql +
             " GROUP BY i.source", args)}
@@ -1331,7 +1394,33 @@ def facets(kind=None, source=None, cat=None, q=None, ramadan=False, year=None, g
                 g = g.strip()
                 if g:
                     genres[g] = genres.get(g, 0) + 1
+        if ram_tabs:
+            # year tabs while browsing Ramadan: the category slug carries the
+            # season year, so keep count(*) with the slug LIKE filter
+            where_t, args_t = _filters(kind=kind, source=source, cat=cat, q=q, ramadan=True)
+            wt = (" WHERE " + " AND ".join(where_t)) if where_t else ""
+            tab = {}
+            rows_t = c.execute(
+                "SELECT cs.cat AS cat, i.id AS iid FROM cats cs JOIN items i ON i.id=cs.item_id " +
+                wt + " AND " + _ramadan_cats_sql("cs"), args_t).fetchall()
+            seen_t = {}
+            for r in rows_t:
+                m = re.search(r"(20\d\d)", r["cat"] or "")
+                if not m:
+                    continue
+                yy = int(m.group(1))
+                if RAMADAN_MIN_YEAR <= yy <= RAMADAN_MAX_YEAR:
+                    seen_t.setdefault(yy, set()).add(r["iid"])
+            tab = {str(y): len(v) for y, v in seen_t.items()}
+            years = tab
     return {"years": years, "genres": genres, "sources": srcs, "kinds": kinds}
+
+
+def _ramadan_cats_sql(alias="cs"):
+    """SQL fragment matching Ramadan category slugs (case-insensitive)."""
+    return ("(lower(%(a)s.cat) LIKE '%%ramadan%%' OR lower(%(a)s.cat) LIKE '%%ramdan%%' "
+            "OR lower(%(a)s.cat) LIKE '%%1ramdan%%' OR %(a)s.cat LIKE '%%رمضان%%')"
+            % {"a": alias})
 
 
 def ramadan_years():
@@ -1342,9 +1431,11 @@ def ramadan_years():
     with _lock:
         c = _local_conn()
         rows = c.execute(
-            "SELECT c.cat AS cat, i.source AS source, COUNT(DISTINCT c.item_id) n "
-            "FROM cats c JOIN items i ON i.id=c.item_id WHERE " + _RAMADAN_CAT_WHERE +
-            " GROUP BY c.cat, i.source").fetchall()
+            "SELECT cs.cat AS cat, i.id AS item_id, i.source AS source "
+            "FROM cats cs JOIN items i ON i.id=cs.item_id "
+            "WHERE COALESCE(i.canonical,1)=1 AND COALESCE(i.hidden,0)=0 AND " +
+            _ramadan_cats_sql("cs")).fetchall()
+    seen = {}
     for r in rows:
         m = re.search(r"(20\d\d)", r["cat"] or "")
         if not m:
@@ -1352,8 +1443,11 @@ def ramadan_years():
         y = int(m.group(1))
         if not (RAMADAN_MIN_YEAR <= y <= RAMADAN_MAX_YEAR):
             continue
-        bucket = out.setdefault(y, {})
-        bucket[r["source"]] = bucket.get(r["source"], 0) + int(r["n"])
+        if r["source"] not in _CloudCatalog.ACTIVE_SOURCES:
+            continue
+        seen.setdefault(y, {}).setdefault(r["source"], set()).add(r["item_id"])
+    for y, srcs in seen.items():
+        out[y] = {s: len(ids) for s, ids in srcs.items()}
     return sorted(out.items())
 
 

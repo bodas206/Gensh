@@ -100,6 +100,46 @@
   const isCurrent = (seq) => seq === viewSeq;
 
   /* ---------------------------------------------------------- lazy images */
+  // A failed artwork URL walks the fallback chain (direct CDN -> app proxy
+  // /img -> local placeholder) instead of leaving a hole in the card.
+  const PLACE_FINAL = 'data:image/svg+xml;utf8,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450" viewBox="0 0 300 450">' +
+    '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1c1530"/>' +
+    '<stop offset="1" stop-color="#2a1f3f"/></linearGradient></defs>' +
+    '<rect width="300" height="450" fill="url(#g)"/>' +
+    '<circle cx="150" cy="190" r="46" fill="rgba(255,255,255,.07)"/>' +
+    '<path d="M150 160v60M120 190h60" stroke="rgba(255,255,255,.16)" stroke-width="6" stroke-linecap="round"/>' +
+    '</svg>');
+  function posterFallbacks(img, raw) {
+    const list = [];
+    if (!raw) return list;
+    try {
+      const u = new URL(raw, location.href);
+      // Cloudflare image resizing variants are the usual culprit when a CDN
+      // refuses direct hotlinks: retry the bare original through the proxy.
+      if (!/\/img$/.test(location.pathname) && u.origin !== location.origin && /^https?:$/.test(u.protocol)) {
+        list.push('/img?u=' + encodeURIComponent(raw));
+      }
+    } catch (e) { /* ignore */ }
+    return list;
+  }
+  function armImg(img) {
+    if (img._armed) return;
+    img._armed = true;
+    let prev = img.getAttribute('src') || '';
+    if (img.currentSrc) prev = img.currentSrc;
+    img._alts = posterFallbacks(img, img.getAttribute('data-src'));
+    const step = function () {
+      if (img._alts && img._alts.length) {
+        const nxt = img._alts.shift();
+        if (nxt && nxt !== prev) { prev = nxt; img.src = nxt; return; }
+      }
+      img.onerror = null;
+      img.src = PLACE_FINAL;
+      img.classList.add('art-fail');
+    };
+    img.addEventListener('error', step);
+  }
   const io = new IntersectionObserver((entries) => {
     for (const e of entries) {
       if (!e.isIntersecting) continue;
@@ -108,6 +148,7 @@
       const src = img.getAttribute('data-src');
       if (!src) continue;
       img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
+      armImg(img);
       img.src = src;
     }
   }, { rootMargin: '500px 0px' });

@@ -133,7 +133,7 @@ VECTOR_G = '''<?xml version="1.0" encoding="utf-8"?>
 
 
 def build_vectors(and_dir):
-    dr = os.path.join(and_dir, "res", "drawable")
+    dr = os.path.join(and_dir, "drawable")
     os.makedirs(dr, exist_ok=True)
     # monochrome adaptive layer: 108dp canvas, 512 glyph scaled into the 66dp safe zone
     s = 68.0 / 512.0
@@ -148,7 +148,7 @@ def build_vectors(and_dir):
 
 
 def build_adaptive(and_dir):
-    anydpi = os.path.join(and_dir, "res", "mipmap-anydpi-v26")
+    anydpi = os.path.join(and_dir, "mipmap-anydpi-v26")
     os.makedirs(anydpi, exist_ok=True)
     icon = '''<?xml version="1.0" encoding="utf-8"?>
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
@@ -160,7 +160,7 @@ def build_adaptive(and_dir):
     for name in ("ic_launcher.xml", "ic_launcher_round.xml"):
         with open(os.path.join(anydpi, name), "w", encoding="utf-8") as f:
             f.write(icon)
-    vals = os.path.join(and_dir, "res", "values")
+    vals = os.path.join(and_dir, "values")
     os.makedirs(vals, exist_ok=True)
     with open(os.path.join(vals, "colors.xml"), "w", encoding="utf-8") as f:
         f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
@@ -176,8 +176,12 @@ if __name__ == "__main__":
         p = build_png(os.path.join(img, name), size, fg=GREEN, bg=BLACK, r_f=0.27, th_f=0.10)
         print("png:", p, os.path.getsize(p), "bytes")
     print("svg:", build_svg(os.path.join(img, "logo.svg")))
+    # Android resources live in the Gradle module (android/src/main/res), not
+    # the retired legacy path; keep the generated palette in colors.xml.
+    ares = os.path.join(root, "android", "src", "main", "res")
     for dpi, size in (("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)):
-        d = os.path.join(root, "android", "res", "mipmap-" + dpi)
+        d = os.path.join(ares, "mipmap-" + dpi)
+        os.makedirs(d, exist_ok=True)
         # legacy launcher: just the green G on transparent
         p = build_png(os.path.join(d, "ic_launcher.png"), size, fg=GREEN, bg=None, r_f=0.33, th_f=0.125)
         print("android:", p, os.path.getsize(p), "bytes")
@@ -185,5 +189,23 @@ if __name__ == "__main__":
         fsz = int(round(size * 108 / 48.0))
         p = build_png(os.path.join(d, "ic_launcher_foreground.png"), fsz, fg=GREEN, bg=None, r_f=0.195, th_f=0.072)
         print("android fg:", p, os.path.getsize(p), "bytes")
-    build_vectors(os.path.join(root, "android"))
-    build_adaptive(os.path.join(root, "android"))
+    build_vectors(ares)
+    ad_any = os.path.join(ares, "mipmap-anydpi-v26")
+    os.makedirs(ad_any, exist_ok=True)
+    icon_xml = '''<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_bg"/>
+    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+    <monochrome android:drawable="@drawable/ic_launcher_mono"/>
+</adaptive-icon>
+'''
+    for name in ("ic_launcher.xml", "ic_launcher_round.xml"):
+        with open(os.path.join(ad_any, name), "w", encoding="utf-8") as f:
+            f.write(icon_xml)
+    vals = os.path.join(ares, "values")
+    os.makedirs(vals, exist_ok=True)
+    with open(os.path.join(vals, "colors.xml"), "w", encoding="utf-8") as f:
+        f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+                '    <color name="ic_launcher_bg">#0B0926</color>\n'
+                '    <color name="gensh_accent">#FF3D7F</color>\n</resources>\n')
+    print("adaptive + colors:", ad_any, vals)

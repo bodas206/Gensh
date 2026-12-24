@@ -945,6 +945,7 @@ html,body,body *{font-family:var(--font) !important;font-weight:900 !important}
   background:rgba(255,197,66,.12);color:#ffd479;border:1px solid rgba(255,197,66,.22);
 }
 .grid.stale{opacity:.96}
+.card-media img.art-fail{object-fit:contain;background:#1c1530}
 
 @media (prefers-reduced-motion:reduce){
   *{animation-duration:.001ms!important;transition-duration:.001ms!important}

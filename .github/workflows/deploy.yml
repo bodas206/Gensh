@@ -18,6 +18,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Publish the release asset + update feed BEFORE deploying the web build:
+      # feeding 1.6 to clients while the page advertises it before the asset is
+      # reachable makes the in-app installer fail with a 404.
+      - name: Publish the APK as a stable GitHub release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          VER=$(python3 -c "import json;print(json.load(open('web/version.json'))['versionName'])")
+          TAG="v${VER}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" "web/gensh.apk" -t "Gensh ${VER}" -n "APK ${VER}" || true
+          fi
+          gh release upload "$TAG" "web/gensh.apk" --clobber
+          echo "APK: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/gensh.apk"
+
       - name: Publish Gensh (Flask API + web/) to Vercel
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
@@ -103,15 +119,3 @@ jobs:
               print("WARN: promote did not succeed; check project production settings")
           PY
 
-      - name: Publish the APK as a stable GitHub release asset
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -e
-          VER=$(python3 -c "import json;print(json.load(open('web/version.json'))['versionName'])")
-          TAG="v${VER}"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" "web/gensh.apk" -t "Gensh ${VER}" -n "APK ${VER}" || true
-          fi
-          gh release upload "$TAG" "web/gensh.apk" --clobber
-          echo "APK: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/gensh.apk"

@@ -111,6 +111,28 @@ def index():
     return send_from_directory(WEB, "index.html")
 
 
+@app.get("/gensh.apk")
+def gensh_apk():
+    """Stable install URL: serve the signed APK from the deployed web/ tree, or
+    redirect to the GitHub release asset when the file is not bundled (the
+    Vercel payload excludes binaries)."""
+    local = os.path.join(WEB, "gensh.apk")
+    if os.path.getsize(local) > 100000 if os.path.exists(local) else False:
+        return send_file(local, mimetype="application/vnd.android.package-archive",
+                         max_age=0, conditional=True)
+    ver = ""
+    try:
+        with open(os.path.join(WEB, "version.json"), encoding="utf-8") as f:
+            ver = (json.load(f) or {}).get("versionName") or ""
+    except Exception:  # noqa: BLE001
+        ver = ""
+    if not ver:
+        abort(404)
+    return Response(status=302, headers={
+        "Location": "https://github.com/bodas206/Gensh/releases/download/v%s/gensh.apk" % ver,
+        "Cache-Control": "no-store"})
+
+
 @app.after_request
 def no_cache(resp):
     if request.path.startswith("/api/"):
