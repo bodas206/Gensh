@@ -814,14 +814,22 @@
       <button type="button" class="fbtn ${b.sort !== 'new' ? 'has' : ''}" data-drop-btn="sort" aria-haspopup="listbox"><span class="fbtn-l">الترتيب</span><b>${esc(curSort.t)}</b><i class="caret"></i></button>
       <div class="fmenu" data-menu="sort">${SORTS.map((s) => optHTML('sort', s.v, s.t, null, s.v === b.sort)).join('')}</div>
     </div>`);
+    // The API returns facets as {value: count} objects; older snapshots used
+    // [{year, count}] / [{genre, count}] arrays. Accept both shapes.
+    const asList = (v, key) => {
+      if (!v) return [];
+      if (Array.isArray(v)) return v;
+      if (typeof v === 'object') return Object.keys(v).map((k) => ({ [key]: k, count: Number(v[k]) || 0 }));
+      return [];
+    };
     if (!b.ramadan) {
-      const yrs = f.years || [];
+      const yrs = asList(f.years, 'year');
       drops.push(`<div class="fdrop" data-drop="year">
         <button type="button" class="fbtn ${b.year ? 'has' : ''}" data-drop-btn="year" aria-haspopup="listbox"><span class="fbtn-l">سنة الإنتاج</span><b>${esc(b.year || 'كل السنين')}</b><i class="caret"></i></button>
         <div class="fmenu" data-menu="year">${optHTML('year', '', 'كل السنين', null, !b.year)}${yrs.map((y) => optHTML('year', y.year, y.year, y.count, String(y.year) === String(b.year))).join('')}</div>
       </div>`);
     }
-    const gens = f.genres || [];
+    const gens = asList(f.genres, 'genre').sort((a, c) => (c.count || 0) - (a.count || 0));
     drops.push(`<div class="fdrop" data-drop="genre">
       <button type="button" class="fbtn ${b.genre ? 'has' : ''}" data-drop-btn="genre" aria-haspopup="listbox"><span class="fbtn-l">النوع</span><b>${esc(b.genre || 'كل الأنواع')}</b><i class="caret"></i></button>
       <div class="fmenu" data-menu="genre">${optHTML('genre', '', 'كل الأنواع', null, !b.genre)}${gens.map((g) => optHTML('genre', g.genre, g.genre, g.count, String(g.genre) === String(b.genre))).join('')}</div>
