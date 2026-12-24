@@ -438,12 +438,10 @@ def api_suggest():
     """Type-ahead suggestions for the search box (titles from all 4 platforms)."""
     q = (request.args.get("q") or "").strip()
     try:
-        from tools import suggest as sg
+        from gensh import suggest as sg
         items = sg.suggest(q, limit=10)
-        if not items:
-            items = sg.debug_probe(q)
-    except Exception as e:  # noqa: BLE001
-        items = [{"q": "DEBUG-ERR: " + repr(e)[:200], "sub": ""}]
+    except Exception:  # noqa: BLE001
+        items = []
     if not items and q:
         try:
             for r, l in db.browse(q=q, limit=10, sort="new"):
