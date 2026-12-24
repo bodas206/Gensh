@@ -1502,10 +1502,10 @@ _ddr_embed_lock = threading.Lock()
 
 def ddr_embed_map():
     global _ddr_embed
-    if _ddr_embed is not None:
+    if _ddr_embed:
         return _ddr_embed
     with _ddr_embed_lock:
-        if _ddr_embed is not None:
+        if _ddr_embed:
             return _ddr_embed
         m = {}
         try:
@@ -1519,7 +1519,11 @@ def ddr_embed_map():
                 m = {r["vid"]: r["embed"] for r in rows if r["embed"]}
         except Exception:  # noqa: BLE001
             m = {}
-        _ddr_embed = m
+        # Only cache a non-empty map: an empty result (e.g. the shard had not
+        # been published yet when this warm instance started) must be retried
+        # on the next call instead of poisoning the instance for its lifetime.
+        if m:
+            _ddr_embed = m
         return m
 
 
