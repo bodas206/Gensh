@@ -344,7 +344,7 @@ class _CloudCatalog:
             return []
         out = []
         for iid, d in self.items.items():
-            if not self._visible(d):
+            if not self._visible(d) or d.get("source") not in self.ACTIVE_SOURCES:
                 continue
             hay = ((d.get("title") or "") + " " + (d.get("base_title") or "")
                    + " " + (d.get("genres") or "")).lower()
@@ -384,6 +384,10 @@ class _CloudCatalog:
             else:
                 if not self._visible(d):
                     continue
+            if source == "all":
+                source = None
+            if (source and source not in self.ACTIVE_SOURCES) or d.get("source") not in self.ACTIVE_SOURCES:
+                continue  # retired platforms never surface publicly
             if kind and d.get("kind") != kind:
                 continue
             if source and d.get("source") != source:
@@ -434,6 +438,8 @@ class _CloudCatalog:
         # publicly: resolve to an active platform or nothing, even for an
         # explicit ?source=shofha from a stale link.
         act = self.ACTIVE_SOURCES
+        if source == "all":
+            source = None
         if source and source not in act:
             return [], 0
         ids = self._base_query(kind=kind, source=source, cat=cat, q=q, year=year,
@@ -500,8 +506,12 @@ class _CloudCatalog:
     def counts(self, kind=None, source=None):
         self.load()
         n = 0
+        if source and source not in self.ACTIVE_SOURCES:
+            return 0
         for d in self.items.values():
             if not self._visible(d):
+                continue
+            if d.get("source") not in self.ACTIVE_SOURCES:
                 continue
             if kind and d.get("kind") != kind:
                 continue
@@ -1401,7 +1411,8 @@ def _search_core(q, limit=96, include_hidden=True):
         return []
     with _lock:
         rows = _local_conn().execute(
-            "SELECT * FROM items WHERE id IN (%s) ORDER BY seen DESC LIMIT ?" % ids,
+            "SELECT * FROM items WHERE id IN (%s)"
+            " AND source IN ('ddr','akwam','laroza','myseed') ORDER BY seen DESC LIMIT ?" % ids,
             hits + [limit]).fetchall()
     return [dict(r) for r in rows]
 
@@ -1412,21 +1423,29 @@ def search(q, limit=96, include_hidden=True):
 
 def new_items(since, limit=30):
     if is_cloud():
-        out = [d for d in cloud().items.values() if float(d.get("added") or 0) > since]
+        cl = cloud()
+        out = [d for d in cl.items.values()
+               if d.get("source") in _CloudCatalog.ACTIVE_SOURCES
+               and float(d.get("added") or 0) > since]
         out.sort(key=lambda d: d.get("added") or 0, reverse=True)
         return out[:limit]
     with _lock:
         rows = _local_conn().execute(
-            "SELECT * FROM items WHERE added>? ORDER BY added DESC LIMIT ?",
+            "SELECT * FROM items WHERE added>? AND source IN ('ddr','akwam','laroza','myseed')"
+            " ORDER BY added DESC LIMIT ?",
             (since, limit)).fetchall()
     return [dict(r) for r in rows]
 
 
 def count_new(since):
     if is_cloud():
-        return sum(1 for d in cloud().items.values() if float(d.get("added") or 0) > since)
+        return sum(1 for d in cloud().items.values()
+                   if d.get("source") in _CloudCatalog.ACTIVE_SOURCES
+                   and float(d.get("added") or 0) > since)
     with _lock:
-        r = _local_conn().execute("SELECT COUNT(*) n FROM items WHERE added>?", (since,)).fetchone()
+        r = _local_conn().execute(
+            "SELECT COUNT(*) n FROM items WHERE added>?"
+            " AND source IN ('ddr','akwam','laroza','myseed')", (since,)).fetchone()
     return int(r["n"])
 
 

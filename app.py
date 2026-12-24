@@ -129,7 +129,11 @@ def no_cache(resp):
 # ---------------------------------------------------------------------- data
 @app.get("/api/status")
 def api_status():
-    return jsonify(indexer.snapshot())
+    snap = indexer.snapshot()
+    if isinstance(snap.get("health"), dict):
+        snap["health"] = {k: v for k, v in snap["health"].items()
+                          if k in catalog.ENABLED_SOURCES}
+    return jsonify(snap)
 
 
 @app.post("/api/refresh")
@@ -149,6 +153,8 @@ def _src_arg():
     # Active platforms only; `shofha` is retired from public browse. A stale
     # explicit link to a retired platform must yield nothing, not "all" results.
     if s and s not in catalog.ENABLED_SOURCES:
+        if s == "all":
+            return ""
         return "__retired__"
     return s if s in catalog.ENABLED_SOURCES else ""
 
@@ -160,12 +166,16 @@ def _retired_source():
 def build_home(source=None):
     source = source or None
     hero, rows = catalog.home_items(24, source=source)
+    snap = dict(indexer.snapshot())
+    h = {k: v for k, v in (snap.get("health") or {}).items()
+         if k in catalog.ENABLED_SOURCES}
+    snap["health"] = h
     return {"hero": [ser(i) for i in hero[:6]],
             "rows": [{"title": r["title"], "items": [ser(i) for i in r["items"]],
                       "style": r["style"], "cat": r.get("cat") or "",
                       "sort": r.get("sort") or "new"} for r in rows if r["items"]],
             "source": source or "all",
-            "status": indexer.snapshot()}
+            "status": snap}
 
 
 def _refresh_home_async(source=""):
