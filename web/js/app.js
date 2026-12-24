@@ -136,10 +136,12 @@
     if (media.dataset.ratio !== key) {
       media.dataset.ratio = key;
       media.style.setProperty('--ar', String(ratio));
-      // the card takes the width its picture needs at the shared row height
+      // the card takes the width its picture needs at the shared row height;
+      // grid cells are already flexible, so only the carousels set an
+      // explicit width (a fixed width in a grid track overflows its column)
       const rowH = media.closest('.grid') ? 250 : (media.closest('.scroller') && media.closest('.card.wide') ? 164 : 172);
       const cardEl = media.closest('.card');
-      if (cardEl) {
+      if (cardEl && !cardEl.closest('.grid')) {
         const maxW = cardEl.classList.contains('wide') ? 460 : 340;
         const minW = cardEl.classList.contains('wide') ? 180 : 110;
         cardEl.style.width = Math.round(Math.max(minW, Math.min(maxW, ratio * rowH))) + 'px';
