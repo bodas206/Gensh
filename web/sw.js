@@ -1,13 +1,13 @@
 ﻿/* Gensh service worker: instant shell, smart API cache, never cache streams */
-const SHELL = 'gensh-shell-v19';
+const SHELL = 'gensh-shell-v20';
 const API_CACHE = 'gensh-api-v1';
 const ASSETS = [
   '/',
-  '/css/app.css?v=19',
-  '/js/api.js?v=19',
-  '/js/player.js?v=19',
-  '/js/app.js?v=19',
-  '/js/bg3d.js?v=19',
+  '/css/app.css?v=20',
+  '/js/api.js?v=20',
+  '/js/player.js?v=20',
+  '/js/app.js?v=20',
+  '/js/bg3d.js?v=20',
   '/fonts/alexandria-arabic.woff2',
   '/fonts/alexandria-latin.woff2',
   '/img/logo.svg',

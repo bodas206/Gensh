@@ -1066,6 +1066,7 @@
       state.browsePage = page + 1;
       state.browseEnd = !d.has_more;
     } catch (e) {
+      if (window.__genshDebug) { window.__genshDebug.push('loadBrowse p' + page + ': ' + (e && e.stack || e)); }
       if (!isCurrent(seq) || gen !== state.browseGen) return;
       if (page === 1) {
         const grid = $('#grid');
