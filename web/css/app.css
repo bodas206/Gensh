@@ -330,7 +330,7 @@ html,body,body *{font-family:var(--font) !important}
   contain:layout style;
 }
 .card-inner{
-  transform-style:preserve-3d;transition:transform .45s var(--ease-out);
+  display:block;transform-style:preserve-3d;transition:transform .45s var(--ease-out);
   will-change:transform;
 }
 .card-media{
@@ -412,9 +412,12 @@ html,body,body *{font-family:var(--font) !important}
 .fchip.on{background:var(--g);color:var(--ink);border-color:transparent;font-weight:650}
 .grid{
   display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));
-  gap:22px 16px;
+  gap:22px 16px;align-items:start;
 }
 .grid .card{width:auto}
+/* in a grid the track is fixed; the artwork shape sets the card's shape
+   instead of stretching a wide banner into a tall column */
+.grid .card-media{aspect-ratio:var(--ar,2/3);width:100%;height:auto}
 .empty{
   display:flex;flex-direction:column;align-items:center;gap:10px;
   padding:80px 20px;color:var(--muted);text-align:center;
