@@ -121,6 +121,14 @@ def hydrate(db_path=DB, log=print):
         log("meta:", len(meta))
     except Exception as e:  # noqa: BLE001
         log("meta skip:", str(e)[:80])
+    try:
+        emb = _json("ddr_embed.json.gz")
+        c.execute("CREATE TABLE IF NOT EXISTS ddr_embed (vid TEXT PRIMARY KEY, embed TEXT NOT NULL, ts REAL)")
+        c.executemany("INSERT OR REPLACE INTO ddr_embed VALUES (?,?,?)",
+                      [(k, v, time.time()) for k, v in emb.items() if v])
+        log("ddr_embed:", len(emb))
+    except Exception as e:  # noqa: BLE001
+        log("ddr_embed skip:", str(e)[:80])
     c.commit()
     c.close()
     log("hydrated:", db_path)

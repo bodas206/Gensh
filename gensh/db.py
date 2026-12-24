@@ -1443,9 +1443,35 @@ def del_streams_like(prefix):
         c.commit()
 
 
+def _overlay_stream(key):
+    """Fresh stream row written by this instance, if any (overlay wins)."""
+    try:
+        row = _overlay().execute("SELECT * FROM streams WHERE key=?", (key,)).fetchone()
+        return dict(row) if row else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _fresh_stream(d, ttl):
+    if not d:
+        return None
+    if ttl and d.get("created") and time.time() - d["created"] > ttl:
+        return None
+    return dict(d)
+
+
 def streams_like(prefix):
     if is_cloud():
-        return cloud().streams_like(prefix)
+        out = {r["key"]: r for r in cloud().streams_like(prefix) if r.get("key")}
+        try:
+            for r in _overlay().execute(
+                    "SELECT * FROM streams WHERE key LIKE ?", (prefix + "%",)).fetchall():
+                d = dict(r)
+                if d.get("key"):
+                    out[d["key"]] = d
+        except Exception:  # noqa: BLE001
+            pass
+        return list(out.values())
     with _lock:
         rows = _local_conn().execute(
             "SELECT * FROM streams WHERE key LIKE ?", (prefix + "%",)).fetchall()
@@ -1454,6 +1480,9 @@ def streams_like(prefix):
 
 def get_stream(key, ttl=1800):
     if is_cloud():
+        hit = _overlay_stream(key)
+        if hit is not None:
+            return _fresh_stream(hit, ttl)
         return cloud().get_stream(key, ttl=ttl)
     with _lock:
         r = _local_conn().execute("SELECT * FROM streams WHERE key=?", (key,)).fetchone()
@@ -1462,6 +1491,42 @@ def get_stream(key, ttl=1800):
     if ttl and r["created"] and time.time() - r["created"] > ttl:
         return None
     return dict(r)
+
+
+# ------------------------------------------------------------ ddr embed map
+# vid -> player embed URL (1vid/vidspeeds). Scraped once locally and shipped as
+# a lazy shard so cloud playback never touches the Cloudflare-challenged host.
+_ddr_embed = None
+_ddr_embed_lock = threading.Lock()
+
+
+def ddr_embed_map():
+    global _ddr_embed
+    if _ddr_embed is not None:
+        return _ddr_embed
+    with _ddr_embed_lock:
+        if _ddr_embed is not None:
+            return _ddr_embed
+        m = {}
+        try:
+            if is_cloud():
+                raw = cloud()._fetch("ddr_embed.json.gz")
+                if raw[:2] == b"\x1f\x8b":
+                    raw = gzip.decompress(raw)
+                m = json.loads(raw.decode("utf-8")) or {}
+            else:
+                rows = _local_conn().execute("SELECT vid, embed FROM ddr_embed").fetchall()
+                m = {r["vid"]: r["embed"] for r in rows if r["embed"]}
+        except Exception:  # noqa: BLE001
+            m = {}
+        _ddr_embed = m
+        return m
+
+
+def ddr_embed_get(vid):
+    if not vid:
+        return ""
+    return (ddr_embed_map() or {}).get(vid, "") or ""
 
 
 # ------------------------------------------------------------ progress

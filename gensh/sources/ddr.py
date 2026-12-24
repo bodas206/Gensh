@@ -9,10 +9,13 @@ from .. import net
 from ..packer import unpack
 from ..util import (base_title, clean, ep_number, is_series_stub, norm, season_of, to_float, to_int, year_of)
 
-BASE = "https://ddramacafe-tv.skin/"
+BASE = "https://dramacafe-tv1.click/"
 # The entry host redirects to a short-lived mirror; keep probing the stable
 # entry host instead of persisting a flaky redirect target as the base.
 PIN_BASE = True
+# dramacafe-tv1.click answers in ~0.5s where the older .skin host often takes
+# 15s+ on a cold connection, so it is the preferred entry host when it answers.
+_FALLBACK_BASE = "https://ddramacafe-tv.skin/"
 _OLD_HOST = re.compile(r"^https?://[a-z0-9.-]*dramacafe-tv\.net(?=/|$)", re.I)
 
 # Cloudflare in front of this host rejects a browser-like ``Accept:
@@ -388,23 +391,47 @@ def resolve(watch_url):
     """
     deadline = time.time() + 20.0
     m = re.search(r"[?&]vid=([^&#]+)", watch_url or "")
-    html = None
-    if m:
-        try:
-            html = net.text(BASE + "embed.php?vid=" + m.group(1), referer=BASE, headers=FETCH_HEADERS,
-                            timeout=(4, 9), retries=1)
-        except Exception:
-            html = None
-    if html is None:
-        html = net.text(watch_url, referer=BASE, timeout=(4, 9), retries=1, headers=FETCH_HEADERS)
+    vid = m.group(1) if m else ""
     srcs = []
-    m = _IFRAME.search(html)
-    if m:
-        srcs.append(_abs(m.group(1), watch_url))
+    # Fast path: the precomputed embed URL (1vid/vidspeeds) is reachable from
+    # datacenter hosts where the main site throws a Cloudflare challenge.
+    try:
+        from .. import db as _db
+        emb = _db.ddr_embed_get(vid) if vid else ""
+    except Exception:  # noqa: BLE001
+        emb = ""
+    if emb:
+        srcs.append(emb)
+    if not srcs:
+        html = None
+        if vid:
+            for host in (BASE, _FALLBACK_BASE):
+                try:
+                    html = net.text(host + "embed.php?vid=" + vid, referer=host, headers=FETCH_HEADERS,
+                                    timeout=(4, 9), retries=1)
+                except Exception:
+                    html = None
+                if html:
+                    break
+        if html is None and "vid=" in (watch_url or ""):
+            html = net.text(watch_url, referer=BASE, timeout=(4, 9), retries=1, headers=FETCH_HEADERS)
+        m = _IFRAME.search(html or "")
+        if m:
+            srcs.append(_abs(m.group(1), watch_url))
+    if not srcs and "vid=" in (watch_url or ""):
+        # Last chance: the /watch.php URL itself (some hosts still serve the
+        # embed iframe there when embed.php has none).
+        try:
+            w = net.text(watch_url, referer=BASE, timeout=(4, 9), retries=1, headers=FETCH_HEADERS)
+        except Exception:
+            w = ""
+        m = _IFRAME.search(w or "")
+        if m:
+            srcs.append(_abs(m.group(1), watch_url))
     if not srcs:
         raise RuntimeError("no embed frame")
 
-    referer = watch_url
+    referer = BASE
     for _ in range(2):
         if not srcs or time.time() > deadline:
             break

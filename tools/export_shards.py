@@ -80,7 +80,8 @@ def build(src=SRC, out=OUT, log=print):
                        "raw": len(json.dumps(chunk, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
                        "gz": len(raw)})
     # remove stale shard files from a previous, larger run
-    keep_files = {"items.json.gz", "streams.json.gz", "cats.json.gz", "meta.json", "index.json"}
+    keep_files = {"items.json.gz", "streams.json.gz", "cats.json.gz", "meta.json", "index.json",
+                  "ddr_embed.json.gz"}
     keep_files.update(sh["file"] for sh in shards)
     for fn in os.listdir(out):
         if fn.startswith("eps_") and fn.endswith(".json.gz") and fn not in keep_files:
@@ -103,6 +104,20 @@ def build(src=SRC, out=OUT, log=print):
     with open(os.path.join(out, "cats.json.gz"), "wb") as f:
         f.write(_gz_json(cats))
     log("cats:", len(cats))
+
+    # ---- ddr embed map: vid -> player embed URL (loaded lazily by the cloud API)
+    try:
+        has_tbl = s.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ddr_embed'").fetchone()
+        emb = {}
+        if has_tbl:
+            for r in s.execute("SELECT vid, embed FROM ddr_embed WHERE embed<>''"):
+                emb[r[0]] = r[1]
+        with open(os.path.join(out, "ddr_embed.json.gz"), "wb") as f:
+            f.write(_gz_json(emb))
+        log("ddr_embed:", len(emb))
+    except Exception as e:  # noqa: BLE001
+        log("ddr_embed skip:", str(e)[:80])
 
     # ---- meta: breaker state, provider bases, status
     meta = {}
