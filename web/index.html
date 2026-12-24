@@ -14,7 +14,7 @@
 <link rel="apple-touch-icon" href="/img/icon-180.png">
 <link rel="preload" href="/fonts/alexandria-arabic.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/alexandria-latin.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/css/app.css?v=22">
+<link rel="stylesheet" href="/css/app.css?v=23">
 </head>
 <body>
 
@@ -53,8 +53,9 @@
     <div class="search" id="search-box">
       <i class="search-glow" aria-hidden="true"></i>
       <svg viewBox="0 0 24 24" class="ic"><path d="M10.5 3a7.5 7.5 0 015.9 12.1l4.3 4.3-1.4 1.4-4.3-4.3A7.5 7.5 0 1110.5 3zm0 2a5.5 5.5 0 100 11 5.5 5.5 0 000-11z"/></svg>
-      <input id="search-input" type="search" placeholder="" aria-label="بحث" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+      <input id="search-input" type="search" placeholder="ابحث عن فيلم أو مسلسل…" aria-label="بحث" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
       <button id="search-clear" class="search-clear" aria-label="مسح" title="مسح">×</button>
+      <div id="search-sug" class="search-sug" hidden></div>
     </div>
     <button id="notif-btn" class="icon-btn notif-btn" title="الإشعارات" aria-label="الإشعارات">
       <svg viewBox="0 0 24 24" class="ic"><path d="M12 22a2.2 2.2 0 002.2-2.2h-4.4A2.2 2.2 0 0012 22zm6-6v-5a6 6 0 10-12 0v5l-2 2v1h16v-1z"/></svg>
@@ -169,9 +170,9 @@
   </button>
 </div>
 
-<script src="/js/bg3d.js?v=22" defer></script>
-<script src="/js/api.js?v=22"></script>
-<script src="/js/player.js?v=22"></script>
-<script src="/js/app.js?v=22"></script>
+<script src="/js/bg3d.js?v=23" defer></script>
+<script src="/js/api.js?v=23"></script>
+<script src="/js/player.js?v=23"></script>
+<script src="/js/app.js?v=23"></script>
 </body>
 </html>

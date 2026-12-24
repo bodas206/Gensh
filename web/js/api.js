@@ -111,6 +111,12 @@ const API = (() => {
     warm: (id) => get('/api/warm', { item: id }),
     warmEp: (ep) => get('/api/warm', { ep }),
     search: (q, signal) => cached('search:' + q, TTL.search, '/api/search', { q }, signal),
+    suggest: (q, signal) => {
+      const key = 'sug:' + q;
+      const hit = memGet(key, 60000);
+      if (hit !== undefined) return Promise.resolve(hit);
+      return get('/api/suggest', { q }, signal).then((v) => { memSet(key, v); return v; });
+    },
     browse: async (params, signal) => {
       const p = Object.assign({ page: 1, sort: 'new', limit: 48, facets: 1 }, params || {});
       const key = 'browse:' + qs(p);

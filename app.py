@@ -433,6 +433,26 @@ def _local_search(q, limit=48, source=None):
     return items
 
 
+@app.get("/api/suggest")
+def api_suggest():
+    """Type-ahead suggestions for the search box (titles from all 4 platforms)."""
+    q = (request.args.get("q") or "").strip()
+    try:
+        from tools import suggest as sg
+        items = sg.suggest(q, limit=10)
+    except Exception:  # noqa: BLE001
+        items = []
+    if not items and q:
+        try:
+            for r, l in db.browse(q=q, limit=10, sort="new"):
+                items.append({"q": r.get("title"), "sub": ("مسلسل" if r.get("kind") == "series" else "فيلم") +
+                              ((" · " + str(r.get("year"))) if r.get("year") else ""),
+                              "id": r.get("id"), "kind": r.get("kind"), "year": str(r.get("year") or "")})
+        except Exception:  # noqa: BLE001
+            pass
+    return jsonify({"typed": q, "items": items[:10]})
+
+
 @app.get("/api/search")
 def api_search():
     q = (request.args.get("q") or "").strip()

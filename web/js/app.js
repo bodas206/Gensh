@@ -123,9 +123,22 @@
     } catch (e) { /* ignore */ }
     return list;
   }
+  // Once a card's artwork has loaded, let the frame take the image's own shape
+  // (wide thumbs become 16:9 banners, posters stay 2:3) so the whole picture
+  // shows without letterbox holes.
+  function shapeMedia(img) {
+    const media = img.closest && img.closest('.card-media, .ep-thumb');
+    if (!media || !img.naturalWidth) return;
+    const ratio = img.naturalWidth / img.naturalHeight;
+    const wide = ratio > 1.12;
+    if (media.classList.contains('media-wide') !== wide) media.classList.toggle('media-wide', wide);
+    // 2:3 frame: a 5:4 poster still fills edge to edge; only extreme shapes letterbox
+    media.classList.toggle('media-contain', ratio < 0.62);
+  }
   function armImg(img) {
     if (img._armed) return;
     img._armed = true;
+    img.addEventListener('load', () => { img.classList.add('loaded'); shapeMedia(img); }, { once: true });
     let prev = img.getAttribute('src') || '';
     if (img.currentSrc) prev = img.currentSrc;
     img._alts = posterFallbacks(img, img.getAttribute('data-src'));
@@ -1494,44 +1507,150 @@
   /* --------------------------------------------------------------- search */
   const si = $('#search-input');
   const sBox = $('#search-box');
-  let sTimer = 0;
+  const sugEl = $('#search-sug');
+  let sTimer = 0, sSeq = 0, sugIdx = -1, sugList = [];
+  const HIST_KEY = 'gensh_search_hist_v1';
+  const readHist = () => { try { const a = JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); return Array.isArray(a) ? a.filter((x) => typeof x === 'string' && x) : []; } catch (e) { return []; } };
+  function pushHist(q) {
+    q = String(q || '').trim();
+    if (!q) return;
+    const a = readHist().filter((x) => x !== q);
+    a.unshift(q);
+    try { localStorage.setItem(HIST_KEY, JSON.stringify(a.slice(0, 12))); } catch (e) {}
+  }
+  function paintSug(items, withHist) {
+    // items: [{q, sub}] ; history entries appended (with a clock icon)
+    const rows = [];
+    if (withHist) readHist().forEach((h) => rows.push({ q: h, sub: 'بحث سابق', hist: true }));
+    items.forEach((x) => { if (!rows.some((r) => r.q === x.q)) rows.push(x); });
+    sugList = rows.slice(0, 12);
+    sugIdx = -1;
+    if (!sugList.length) { sugEl.hidden = true; sugEl.innerHTML = ''; return; }
+    sugEl.innerHTML = sugList.map((r, i) => `<button type="button" class="sug-item" data-i="${i}" role="option">
+        <span class="sug-ic">${r.hist ? '<svg viewBox="0 0 24 24" class="ic"><path d="M12 3a9 9 0 100 18 9 9 0 000-18zm1 4v5l4 2.2-1 1.7-5-2.7V7z"/></svg>' : '<svg viewBox="0 0 24 24" class="ic"><path d="M10.5 3a7.5 7.5 0 015.9 12.1l4.3 4.3-1.4 1.4-4.3-4.3A7.5 7.5 0 1110.5 3zm0 2a5.5 5.5 0 100 11 5.5 5.5 0 000-11z"/></svg>'}</span>
+        <span class="sug-q">${esc(r.q)}</span><small class="sug-sub">${esc(r.sub || '')}</small></button>`).join('');
+    sugEl.hidden = false;
+  }
+  function hideSug() { sugEl.hidden = true; sugIdx = -1; }
+  function setSugActive() {
+    $$('.sug-item', sugEl).forEach((el, i) => el.classList.toggle('on', i === sugIdx));
+    const cur = sugIdx >= 0 ? $$('.sug-item', sugEl)[sugIdx] : null;
+    if (cur) cur.scrollIntoView({ block: 'nearest' });
+  }
+  let sugWarm = 0;
+  function suggest(q) {
+    const seq = ++sSeq;
+    q = (q || '').trim();
+    if (q.length < 1) { paintSug([], true); return; }
+    clearTimeout(sugWarm);
+    sugWarm = setTimeout(async () => {
+      try {
+        const typed = q;
+        let rows = readHist().filter((h) => h !== typed).slice(0, 4).map((h) => ({ q: h, sub: 'بحث سابق', hist: true }));
+        try {
+          const s = await API.suggest(typed, state.abort ? state.abort.signal : undefined);
+          (s.items || []).forEach((it) => {
+            const t = String(it.q || '').trim();
+            if (!t || t === typed) return;
+            if (!rows.some((r) => r.q === t)) rows.push({ q: t, sub: it.sub || '', id: it.id || '' });
+          });
+        } catch (e2) { /* fall back to the search api below */ }
+        if (!rows.some((r) => r.q !== typed && !r.hist)) {
+          const d = await API.search(typed, state.abort ? state.abort.signal : undefined);
+          const seen = new Set();
+          (d.items || []).forEach((it) => {
+            const t = (it.title || '').trim();
+            if (!t || seen.has(t) || t === typed) return; seen.add(t);
+            rows.push({ q: t, sub: (it.kind === 'series' ? 'مسلسل' : 'فيلم') + (it.year ? ' · ' + it.year : ''), id: it.id });
+          });
+        }
+        if (seq !== sSeq || document.activeElement !== si) return;
+        // keep the typed text first so Enter still means "search what I typed"
+        rows.unshift({ q: typed, sub: 'ابحث عن «' + typed + '»', typed: true });
+        sugList = rows.slice(0, 12);
+        sugIdx = -1;
+        sugEl.innerHTML = sugList.map((r, i) => `<button type="button" class="sug-item ${i === 0 ? 'sug-typed' : ''}" data-i="${i}" role="option">
+            <span class="sug-ic">${r.hist ? '<svg viewBox="0 0 24 24" class="ic"><path d="M12 3a9 9 0 100 18 9 9 0 000-18zm1 4v5l4 2.2-1 1.7-5-2.7V7z"/></svg>' : r.typed ? '<svg viewBox="0 0 24 24" class="ic"><path d="M10.5 3a7.5 7.5 0 015.9 12.1l4.3 4.3-1.4 1.4-4.3-4.3A7.5 7.5 0 1110.5 3zm0 2a5.5 5.5 0 100 11 5.5 5.5 0 000-11z"/></svg>' : '<svg viewBox="0 0 24 24" class="ic"><path d="M4 6h16v12H4zm2 2v8h12V8zm2 1.5h8v1.5H8zm0 3h5v1.5H8z"/></svg>'}</span>
+            <span class="sug-q">${esc(r.q)}</span><small class="sug-sub">${esc(r.sub || '')}</small></button>`).join('');
+        sugEl.hidden = false;
+      } catch (e) { /* suggestions are best-effort; history stays visible */ }
+    }, 120);
+  }
   function resetSearchInput() {
     clearTimeout(sTimer);
     sTimer = 0;
     if (si.value) si.value = '';
     sBox.classList.remove('has-value');
+    hideSug();
     si.blur();
   }
   function runSearch(q) {
     q = (q || '').trim();
     if (q.length < 1) return;
+    pushHist(q);
     if (location.hash.startsWith('#/search')) location.replace('#/search?q=' + encodeURIComponent(q));
     else location.hash = '#/search?q=' + encodeURIComponent(q);
   }
+  si.addEventListener('focus', () => { if (!si.value.trim()) paintSug([], true); });
   si.addEventListener('input', () => {
     sBox.classList.toggle('has-value', !!si.value);
     clearTimeout(sTimer);
     const q = si.value.trim();
-    if (q.length < 1) return;
-    sTimer = setTimeout(() => { sTimer = 0; runSearch(q); }, 300);
+    if (q.length < 1) { sSeq++; paintSug([], true); return; }
+    suggest(q);
+    sTimer = setTimeout(() => { sTimer = 0; }, 300);
   });
   si.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (sugEl.hidden || !sugList.length) return;
+      e.preventDefault();
+      const n = sugList.length;
+      sugIdx = e.key === 'ArrowDown' ? (sugIdx + 1) % n : (sugIdx <= 0 ? n - 1 : sugIdx - 1);
+      setSugActive();
+      return;
+    }
+    if (e.key === 'Escape') { hideSug(); return; }
     if (e.key === 'Enter') {
       e.preventDefault();
-      const q = si.value.trim();
+      let q = si.value.trim();
+      if (sugIdx >= 0 && sugList[sugIdx]) q = sugList[sugIdx].q;
       clearTimeout(sTimer); sTimer = 0;
       if (q.length >= 1) {
         runSearch(q);
         si.value = '';
         sBox.classList.remove('has-value');
+        hideSug();
         si.blur();
       }
     }
   });
+  sugEl.addEventListener('mousedown', (e) => {
+    // mousedown (not click) so the input keeps focus until we navigate
+    const b = e.target.closest && e.target.closest('.sug-item');
+    if (!b) return;
+    e.preventDefault();
+    const r = sugList[Number(b.dataset.i)];
+    if (!r) return;
+    clearTimeout(sTimer); sTimer = 0;
+    if (r.id && !r.hist) {
+      // a real title from the catalog: go straight to its page like a Google
+      // result would, instead of running a text search
+      pushHist(r.q);
+      location.hash = '#/item/' + encodeURIComponent(r.id);
+    } else {
+      runSearch(r.q);
+    }
+    si.value = '';
+    sBox.classList.remove('has-value');
+    hideSug();
+    si.blur();
+  });
+  document.addEventListener('pointerdown', (e) => { if (!sBox.contains(e.target)) hideSug(); }, true);
   $('#search-clear').onclick = () => {
     clearTimeout(sTimer); sTimer = 0;
     si.value = '';
     sBox.classList.remove('has-value');
+    hideSug();
     si.blur();
     if (state.route === 'search') location.hash = '#/';
   };
