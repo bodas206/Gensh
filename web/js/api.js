@@ -100,7 +100,8 @@ const API = (() => {
       return cached('cats', TTL.cats, '/api/categories');
     },
     status: () => get('/api/status'),
-    item: (id, signal) => cached('item:' + id, TTL.item, '/api/item/' + encodeURIComponent(id), null, signal),
+    item: (id, signal) => cached('item:' + id, TTL.item, '/api/item/' + String(id), null, signal),
+    _v: 18,
     play: (item, ep, refresh, q) => {
       const p = { item, ep: ep || '' };
       if (refresh) p.refresh = '1';
